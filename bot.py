@@ -2037,13 +2037,11 @@ def save_collection(c):
 def take_submissions(ch, new):
     """While a collection is open, keep the DMs in `new` that start with "submit" (one entry per person, a
     later one replacing theirs) and return the rest for the usual handling."""
-    c = load_collection()
-    if not c:
-        return new
     rest = []
     for m in new:
         text = m.get("content") or ""
-        if not SUBMIT.match(text):
+        c = load_collection()  # each time: a reveal while we were answering the last one must stay closed
+        if not c or not SUBMIT.match(text):
             rest.append(m)
             continue
         entry = SUBMIT.sub("", text, count=1).strip()
@@ -2074,7 +2072,8 @@ BLOTTO_SOLDIERS = 100
 def blotto_alloc(text):
     """The split in an entry ("10 20 30 20 20", "my pick: 16,32,0,0,52"): its last five whole numbers,
     if they add up to 100. None otherwise."""
-    nums = [int(n) for n in re.findall(r"(?<![\w.])\d+(?![\w.])", text)]
+    # "1. 10" is a list marker and "9.5" isn't whole, but a period ending the entry is just punctuation
+    nums = [int(n) for n in re.findall(r"(?<![\w.])\d+(?!\w|\.(?!\s*$))", text)]
     if len(nums) < len(BLOTTO_VALUES):
         return None
     alloc = tuple(nums[-len(BLOTTO_VALUES):])
@@ -2110,6 +2109,27 @@ def blotto_table(rows, limit):
 def collect_names(c):
     """Who's sent one in, alphabetical so the order says nothing about which entry is whose."""
     return sorted((c.get("names", {}).get(u, "someone") for u in c["entries"]), key=str.lower)
+
+
+def collect_pages(lines, limit=1900):
+    """Join lines into as few messages as fit `limit`: a round is closed once revealed, so nothing can be cut."""
+    pages = [""]
+    for line in lines:
+        while line:
+            room = limit - len(pages[-1])
+            if len(line) + 1 > room and pages[-1]:
+                pages.append("")
+                continue
+            pages[-1] += line[:limit - 1] + "\n"
+            line = line[limit - 1:]
+    return [p.rstrip("\n") for p in pages]
+
+
+def save_last_round(c, names, order):
+    """Keep the revealed round, entries in the order posted, for /collect status and answers."""
+    with open(COLLECT_LAST_FILE, "w") as f:
+        json.dump({"prompt": c["prompt"], "names": names, "revealed": time.time(), "by": c["by"],
+                   "key": [[c.get("names", {}).get(u, "someone"), e] for u, e in order]}, f)
 
 
 def collect_command(m, cmd):
@@ -2153,8 +2173,8 @@ def collect_command(m, cmd):
             return "```\n⎿ no revealed round to answer. /collect reveal first\n```"
         if m["author"]["id"] not in (last.get("by"), ADMIN_ID):
             return "```\n/collect answers: only whoever started the round can\n```"
-        body = "\n".join(f"{k + 1}. {who}: {e}" for k, (who, e) in enumerate(last["key"]))
-        return (f"{last['prompt']}, who wrote what:\n" + body)[:1900]
+        return collect_pages([f"{last['prompt']}, who wrote what:"]
+                             + [f"{k + 1}. {who}: {e}" for k, (who, e) in enumerate(last["key"])])
     if sub == "reveal":
         if not c:
             return ("```\n⎿ nothing being collected. the last round's already out, /collect answers shows who "
@@ -2171,20 +2191,19 @@ def collect_command(m, cmd):
             rows = [(who, a) for who, a in rows if a]
             if len(rows) < 2:
                 return "```\n⎿ closed. only one split came in, nobody to fight\n```"
+            save_last_round(c, names, order)  # else /collect answers would show the round before this one
             return (f"castle game, {len(rows)} in, everyone vs everyone (castles 1-5, avg points per matchup):\n"
                     + blotto_table(rows, 1800))[:1900]
-        with open(COLLECT_LAST_FILE, "w") as f:  # the key, in the order posted, for /collect answers
-            json.dump({"prompt": c["prompt"], "names": names, "revealed": time.time(), "by": c["by"],
-                       "key": [[c.get("names", {}).get(u, "someone"), e] for u, e in order]}, f)
-        body = "\n".join(f"{k + 1}. {e}" for k, e in enumerate(entries))
-        tail = (f"\nfrom (alphabetical, not in that order): {', '.join(names)}"
+        save_last_round(c, names, order)
+        tail = (f"from (alphabetical, not in that order): {', '.join(names)}"
                 "\nguess away, `/collect answers` shows who wrote which")
-        out = f"{c['prompt']} ({len(entries)}, shuffled):\n" + body[:1900 - len(c['prompt']) - len(tail) - 30] + tail
+        out = collect_pages([f"{c['prompt']} ({len(entries)}, shuffled):"]
+                            + [f"{k + 1}. {e}" for k, e in enumerate(entries)] + [tail])
         rows = [(f"#{k + 1}", blotto_alloc(e)) for k, e in enumerate(entries)]
         rows = [(n, a) for n, a in rows if a]
         if len(rows) >= 2 and len(rows) * 2 >= len(entries):  # they're castle splits: play them out, no names
-            out = [out, "scored as the castle game, everyone vs everyone (avg points per matchup):\n"
-                   + blotto_table(rows, 1800)]
+            out.append("scored as the castle game, everyone vs everyone (avg points per matchup):\n"
+                       + blotto_table(rows, 1800))
         return out
     if c:
         return f"```\n⎿ already collecting: {c['prompt']}\n  /collect reveal or /collect cancel first\n```"
@@ -2229,6 +2248,7 @@ SEND_MESSAGES = 1 << 11
 
 
 MUTES_FILE = config.data("mutes.json")  # survives restarts, so no mute is left behind
+MUTES_LOCK = threading.Lock()  # unmutes run on timer threads
 
 
 def _load_mutes():
@@ -2244,19 +2264,32 @@ def _save_mutes(mutes):
         json.dump(mutes, f)
 
 
-def unmute(user_id):
-    """Put back whatever channel overwrite the user had before the mute."""
-    mutes = _load_mutes()
-    entry = mutes.pop(user_id, None)
+def _set_mute(user_id, entry):
+    """Record or (entry None) forget one mute, rereading the file so another thread's change isn't lost."""
+    with MUTES_LOCK:
+        mutes = _load_mutes()
+        mutes.pop(user_id, None)
+        if entry:
+            mutes[user_id] = entry
+        _save_mutes(mutes)
+
+
+def unmute(user_id, retry=30):
+    """Put back whatever channel overwrite the user had before the mute. If Discord can't be reached the
+    record stays, to be tried again with growing waits for about an hour and then at the next start."""
+    entry = _load_mutes().get(user_id)
     if entry is None:
         return
     url = f"https://discord.com/api/v10/channels/{CHANNEL}/permissions/{user_id}"
     before = entry["before"]
     if before:
-        call("PUT", url, {"type": 1, "allow": before["allow"], "deny": before["deny"]})
+        done = call("PUT", url, {"type": 1, "allow": before["allow"], "deny": before["deny"]})
     else:
-        call("DELETE", url)
-    _save_mutes(mutes)
+        done = call("DELETE", url)
+    if done is not None:
+        _set_mute(user_id, None)
+    elif retry <= 1920:
+        threading.Timer(retry, unmute, [user_id, retry * 2]).start()
 
 
 def mute_in_channel(user_id, seconds):
@@ -2265,7 +2298,9 @@ def mute_in_channel(user_id, seconds):
     if user_id in mutes:  # already muted: just extend it, keeping the original overwrite to restore
         before = mutes[user_id]["before"]
     else:
-        chan = call("GET", f"https://discord.com/api/v10/channels/{CHANNEL}") or {}
+        chan = call("GET", f"https://discord.com/api/v10/channels/{CHANNEL}")
+        if chan is None:  # can't tell what to put back afterwards, and guessing would delete their overwrite
+            return False
         before = next((o for o in chan.get("permission_overwrites", []) if o["id"] == user_id), None)
     url = f"https://discord.com/api/v10/channels/{CHANNEL}/permissions/{user_id}"
     allow = int(before["allow"]) if before else 0
@@ -2273,8 +2308,7 @@ def mute_in_channel(user_id, seconds):
     if call("PUT", url, {"type": 1, "allow": str(allow & ~SEND_MESSAGES),
                          "deny": str(deny | SEND_MESSAGES)}) is None:
         return False
-    mutes[user_id] = {"until": time.time() + seconds, "before": before}
-    _save_mutes(mutes)
+    _set_mute(user_id, {"until": time.time() + seconds, "before": before})
     threading.Timer(seconds, unmute, [user_id]).start()
     return True
 
@@ -2285,7 +2319,9 @@ for _uid, _entry in _load_mutes().items():
 
 
 def cooldown_left(table, key):
-    return max(0, int(IMITATE_COOLDOWN - (time.monotonic() - table.get(key, 0))))
+    if key not in table:  # monotonic() can start near 0 at boot, so 0 doesn't mean "long ago"
+        return 0
+    return max(0, int(IMITATE_COOLDOWN - (time.monotonic() - table[key])))
 
 
 def run_command(m, history):
