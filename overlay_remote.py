@@ -10,7 +10,7 @@ Three locks on the door, all required:
   3. every request carries a per-device bearer token "<device id>.<secret>" (32 random bytes), handed out once through
      a one-time pairing code from `overlay_pair.py new`. Only SHA-256 hashes of tokens and codes are stored.
 """
-import hashlib, hmac, ipaddress, json, os, secrets, shutil, subprocess, threading, time
+import contextlib, fcntl, hashlib, hmac, ipaddress, json, os, secrets, shutil, subprocess, threading, time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 try:
@@ -31,6 +31,15 @@ _whois = {}          # ip -> (monotonic time, user id or None)
 _self = (0.0, None)  # (monotonic time, status dict)
 _fails = []          # monotonic times of failed pair attempts (global rate limit)
 _seen_write = {}     # device id -> last time last_seen was written
+
+
+@contextlib.contextmanager
+def _files():
+    """Hold this around a read-change-write of the two files: overlay_pair.py is another process, and without a file
+    lock the bot's last_seen write could bring back a device it had just revoked."""
+    with _lock, open(DEVICES_FILE + ".lock", "a") as f:
+        fcntl.flock(f, fcntl.LOCK_EX)  # released when f closes
+        yield
 
 
 def _write_private(path, obj):
@@ -149,7 +158,7 @@ def check_token(token):
     now = time.time()
     if now - _seen_write.get(did, 0) > 300:
         _seen_write[did] = now
-        with _lock:
+        with _files():
             data = _read(DEVICES_FILE, {})
             if did in (data.get("devices") or {}):
                 data["devices"][did]["last_seen"] = int(now)
@@ -158,7 +167,7 @@ def check_token(token):
 
 
 def revoke(did):
-    with _lock:
+    with _files():
         data = _read(DEVICES_FILE, {})
         gone = (data.get("devices") or {}).pop(did, None)
         _write_private(DEVICES_FILE, data)
@@ -171,7 +180,7 @@ def new_code(name="", ttl=CODE_TTL):
     """A one-time pairing code like K7QX-M2PA-9DLW (60 bits), valid for `ttl` seconds."""
     raw = "".join(secrets.choice(CODE_ALPHABET) for _ in range(12))
     code = f"{raw[:4]}-{raw[4:8]}-{raw[8:]}"
-    with _lock:
+    with _files():
         data = _read(PAIRING_FILE, {})
         codes = [c for c in data.get("codes") or [] if c.get("expires", 0) > time.time()]
         codes.append({"hash": _h(raw), "name": name, "expires": int(time.time() + ttl)})
@@ -186,7 +195,7 @@ def norm_code(code):
 def redeem(code, name="", os_name=""):
     """Trade a pairing code for a device token. Returns (device id, token) or an error string."""
     now = time.monotonic()
-    with _lock:
+    with _files():
         _fails[:] = [t for t in _fails if now - t < 600]
         if len(_fails) >= 10:
             return "too many wrong codes, wait a few minutes"
