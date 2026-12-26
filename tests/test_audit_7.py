@@ -1,6 +1,6 @@
 """Regression tests for bot.py's owner turns and DM responder: reply cleanup, DM rate limits, leftover steers.
 Run: python3 -m unittest tests.test_audit_7 -v   (from the repo root; touches only temp dirs)"""
-import ast, json, math, os, re, tempfile, threading, time, unittest
+import ast, json, math, os, re, subprocess, sys, tempfile, threading, time, unittest, uuid
 from types import SimpleNamespace
 
 HERE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -54,6 +54,62 @@ class TestLeftoverSteers(unittest.TestCase):
         self.assertEqual(ns["unclaimed_steers"](), [{"id": "1"}])
         self.assertFalse(os.path.exists(mine))
         self.assertTrue(os.path.exists(theirs))
+
+
+class TestOwnerTurn(unittest.TestCase):
+    """owner_turn end to end with a fake claude (a script that logs its stdin) and everything else stubbed."""
+
+    def turn(self, script, session="", side_news=None):
+        self.d = d = tempfile.mkdtemp(prefix="audit7_")
+        path = lambda n: os.path.join(d, n)
+        with open(path("claude"), "w") as f:
+            f.write(f"#!{sys.executable}\nimport json, os, sys\nD = {d!r}\nsaid = sys.stdin.read()\n"
+                    "open(os.path.join(D, 'said.txt'), 'w').write(said)\n"
+                    "def result(t): print(json.dumps({'type': 'result', 'result': t}))\n" + script)
+        os.chmod(path("claude"), 0o755)
+        for n, text in (("session", session), ("side", json.dumps(side_news) if side_news else "")):
+            if text:
+                with open(path(n), "w") as f:
+                    f.write(text)
+        same = lambda *a, **k: ""
+        presence = SimpleNamespace(tool=same, finish=same, working=False)
+        ns = bot_parts(
+            "owner_turn", "keep_result", "AUTH_FAILURE", "USAGE_LIMIT", "auth_failed", "api_failed", "refused_by_api",
+            "save_json", "save_failed",
+            subprocess=subprocess, uuid=uuid, CLAUDE=path("claude"), OWNER_SESSION_FILE=path("session"),
+            OWNER_SEEN_FILE=path("seen"), SIDE_NEWS_FILE=path("side"), AGENT_TOOLS="", OWNER_SYSTEM="", CODEX="",
+            HERE=d, NAMES={"m": "bot"}, OWNER_MODE="m", OWNER_STYLE={"m": ""}, MODEL="x", STEER_SETTINGS="{}",
+            GIT_ID={}, ADMIN_ID="1", OWNER_IDLE=60, OWNER_MAX=60, standing_rules=same, status_tool=same,
+            owner_presence_text=same, setup_news=same, set_working=same, overlay_working=same, dm_typing=same,
+            reading_time=lambda b: 0, is_local=lambda b: False, dm_text=lambda m, images=False: m["content"],
+            TurnPresence=lambda *a: presence, take_status=lambda t, who: t, revoice=lambda t: t,
+            wait_for_api=lambda: True, side_procs=set(), owner_job={}, owner_proc=None,
+            wf=SimpleNamespace(told=lambda since: [e for e in [{"time": time.time() - 60, "source": "check-in",
+                                                               "text": "disk is full"}] if e["time"] > since],
+                               fmt=str))
+        reply = ns["owner_turn"]("c", [{"id": "5", "content": "what was that"}])
+        with open(path("said.txt")) as f:
+            return reply, f.read()
+
+    side = [{"time": "now", "said": "book it", "reply": "booked"}]
+
+    def test_news_survives_a_lost_session(self):
+        reply, said = self.turn("if '--resume' in sys.argv:\n    sys.exit('No conversation found with session ID')\n"
+                                "result('ok')\n", session="old", side_news=self.side)
+        self.assertEqual(reply, "ok")
+        self.assertIn("disk is full", said)
+        self.assertIn("booked", said)
+
+    def test_news_survives_a_retry_of_a_fresh_session(self):
+        reply, said = self.turn("p = os.path.join(D, 'tried')\nif not os.path.exists(p):\n    open(p, 'w').close()\n"
+                                "    result('API Error: Connection error.')\n    sys.exit(1)\nresult('ok')\n",
+                                side_news=self.side)
+        self.assertEqual(reply, "ok")
+        self.assertIn("disk is full", said)
+        self.assertIn("booked", said)
+
+    def test_stop_stays_quiet_when_claude_exits_on_sigterm_itself(self):
+        self.assertEqual(self.turn("sys.exit(143)\n")[0], "")
 
 
 if __name__ == "__main__":

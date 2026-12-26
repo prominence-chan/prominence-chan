@@ -2972,6 +2972,18 @@ def owner_turn(channel, batch, retried=False, side=False):
             os.remove(SIDE_NEWS_FILE)
         except (OSError, ValueError):
             pass
+
+    def put_news_back():
+        """The session that was handed the news is gone, so the retry's new one has to get it again."""
+        with open(OWNER_SEEN_FILE, "w") as f:
+            f.write(str(seen))
+        if side_news:
+            try:
+                later = json.load(open(SIDE_NEWS_FILE))  # a parallel agent finished in the meantime
+            except (OSError, ValueError):
+                later = []
+            save_json(SIDE_NEWS_FILE, (side_news + later)[-20:])
+
     preface = ""
     if news:
         preface = ("[context, not from the owner: texts you sent them on your own since their last message]\n"
@@ -3076,6 +3088,8 @@ def owner_turn(channel, batch, retried=False, side=False):
             return "my model request failed mid-turn. some actions may have already run"
         # no network (the computer just woke up, wifi dropped): wait it out and try once more
         if not retried and wait_for_api():
+            if fresh and not side:  # its session was never saved, so the retry starts another one
+                put_news_back()
             return owner_turn(channel, batch, retried=True, side=side)
         return "my internet died mid-thought. say it again in a bit"
     if timed_out.is_set():
@@ -3085,8 +3099,9 @@ def owner_turn(channel, batch, retried=False, side=False):
             f.write(sid)
     if proc.returncode != 0 and not fresh and not side and "conversation" in (err or "").lower():
         os.remove(OWNER_SESSION_FILE)  # the saved session is gone: start over
+        put_news_back()
         return owner_turn(channel, batch, retried)
-    if proc.returncode and proc.returncode < 0:
+    if proc.returncode < 0 or proc.returncode == 143:  # 143: claude caught the SIGTERM and exited by itself
         return ""  # killed by /stop, which already answered
     out = revoice(take_status(out or "", ADMIN_ID))
     if not out and proc.returncode == 0:
