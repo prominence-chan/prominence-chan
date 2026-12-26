@@ -183,6 +183,16 @@ class Batch(Repo):
                 contribute.set_baseline()
         self.assertTrue(os.path.exists(os.path.join(contribute.BASE, "a.py")))
 
+    def test_a_sent_batch_is_not_offered_again(self):
+        self.go(lambda: write(self.clone, "b.txt", "new\n"))
+        real = contribute.run
+        with mock.patch.object(contribute, "run", lambda cmd, **kw: "" if "push" in cmd else real(cmd, **kw)), \
+                mock.patch.object(contribute, "core_files", side_effect=RuntimeError("offline")):
+            contribute.send()  # the issue and PR are out; only the new baseline couldn't be taken
+        st = contribute.load_state()
+        self.assertNotIn("pending", st)
+        self.assertGreater(st["since"], 0)
+
 
 if __name__ == "__main__":
     unittest.main()

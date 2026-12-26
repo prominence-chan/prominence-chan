@@ -320,7 +320,13 @@ def send():
          f"https://github.com/{target}.git", f"HEAD:refs/heads/{branch}"], cwd=CLONE, timeout=600)
     pr = run(["gh", "pr", "create", "-R", repo, "--base", upstream.BRANCH, "--head", head, "--title", p["title"],
               "--body", p["body"] + f"\n\nCloses #{num}"])
-    finish(st, f"sent: {pr}")
+    try:
+        finish(st, f"sent: {pr}")
+    except Exception as e:  # noqa: BLE001  (it's public already: left pending, it would be sent a second time)
+        print("couldn't take a new baseline, keeping the old one:", e)
+        st.pop("pending", None)
+        st["since"], st["last_result"] = time.time(), f"sent: {pr}"
+        save_state(st)
     return issue, pr
 
 
