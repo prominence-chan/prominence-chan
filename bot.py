@@ -6778,7 +6778,10 @@ class BotOverlay(overlay_bridge.Backend):
             with open(ANSWER_FILE + ".tmp", "w") as f:
                 json.dump({"id": qid, "text": dm_text(answer, images=True)}, f)
             os.replace(ANSWER_FILE + ".tmp", ANSWER_FILE)
-            os.remove(ASK_FILE)
+            try:
+                os.remove(ASK_FILE)
+            except FileNotFoundError:  # the asker already took the answer and cleaned up
+                pass
         elif owner_proc and owner_proc.poll() is None:  # busy: steer it or start a parallel agent, like a DM now
             with overlay_lock:
                 overlay_reqs[rid]["route"] = "routing"
@@ -6942,7 +6945,7 @@ while True:
                 "The chat has been quiet for a while. Start a new casual conversation with the group: "
                 "a greeting, a question, or something you're thinking about. One short message; "
                 "SKIP is not allowed.")), tagged=True).strip()
-            if out and not out.upper().startswith("SKIP"):
+            if out and not is_skip(out):
                 typing()
                 time.sleep(2)
                 call("POST", API, {"content": clip(out.splitlines()[0], 1900)})
