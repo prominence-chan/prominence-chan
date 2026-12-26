@@ -1,6 +1,7 @@
 """Regression tests for bot.py's Gateway loop, message index and /imitate sampling.
 Run: python3 -m unittest tests/test_audit_4.py"""
-import ast, json, math, os, random, sys, tempfile, threading, time, types, unittest
+import ast, json, math, os, random, re, sys, tempfile, threading, time, types, unittest
+import urllib.parse
 from unittest import mock
 
 HERE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -129,6 +130,15 @@ class TestControlTraffic(unittest.TestCase):
         for text in ("```\n✻ switched to dry texter mode · now x\n```", "```\n✻ x is online · booted in y mode\n```",
                      "```\n⎿ Found 9 messages from x, learning from 9\n  Now talking as x.\n```", "```\n⚙ x is now an admin\n```"):
             self.assertTrue(self.f(msg(1, "bot", text)), text)
+
+
+class TestFindUser(unittest.TestCase):
+    def test_bare_at_sign_matches_nobody(self):
+        """"/op @" must not make whoever spoke first in the last 100 messages an admin."""
+        ns = load({"find_user"}, re=re, urllib=urllib, GUILD="g", call=lambda *a: None,
+                  recent=lambda n: [{"author": {"id": "u1", "username": "someone"}}])
+        self.assertIsNone(ns["find_user"]("@"))
+        self.assertEqual(ns["find_user"]("@some")["id"], "u1")
 
 
 class TestGateway(unittest.TestCase):

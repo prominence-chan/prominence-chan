@@ -1827,6 +1827,8 @@ def find_user(query):
         member = call("GET", f"https://discord.com/api/v10/guilds/{GUILD}/members/{mention.group(1) or mention.group(2)}")
         return member["user"] if member else None
     q = q.lstrip("@").lower()
+    if not q:  # just "@": empty text is "in" every name below, and /op would take the first one
+        return None
     members = call("GET", f"https://discord.com/api/v10/guilds/{GUILD}/members/search?query={urllib.parse.quote(q)}&limit=10") or []
     # exact username beats exact display name beats exact server nickname (nicknames get pranked)
     for key in (lambda m: m["user"]["username"], lambda m: m["user"].get("global_name"), lambda m: m.get("nick")):
