@@ -319,17 +319,41 @@ def save_json(path, obj):
 save_failed = {}
 
 
+_optouts = {"known": set(), "bad": False}  # the last list read, and whether the file is damaged right now
+
+
 def opted_out_ids():
+    """Ids of everyone who typed /optout. If the file is damaged or unreadable, the last list read plus any ids
+    still legible in it: reading it as empty would quietly opt everyone back in."""
     try:
-        return set(json.load(open(OPTOUT_FILE)))
-    except (OSError, ValueError):
-        return set()
+        with open(OPTOUT_FILE, errors="replace") as f:
+            text = f.read()
+    except FileNotFoundError:
+        text = "[]"
+    except OSError:
+        return set(_optouts["known"])
+    try:
+        ids, bad = set(json.loads(text)), False
+    except (ValueError, TypeError):
+        ids, bad = _optouts["known"] | set(re.findall(r'"(\d+)"', text)), True
+        if not _optouts["bad"]:
+            print(f"optout.json is damaged: going by the {len(ids)} opt-outs still known", flush=True)
+    _optouts.update(known=ids, bad=bad)
+    return set(ids)
 
 
 def set_opted_out(user_id, out):
+    """Returns False if it couldn't be saved."""
     ids = opted_out_ids()
-    ids = ids | {user_id} if out else ids - {user_id}
-    save_json(OPTOUT_FILE, sorted(ids))
+    try:
+        if _optouts["bad"]:  # keep the damaged file for the owner to look at before writing over it
+            shutil.copyfile(OPTOUT_FILE, f"{OPTOUT_FILE}.corrupt-{int(time.time())}")
+        elif os.path.exists(OPTOUT_FILE):
+            open(OPTOUT_FILE).close()  # there but unreadable: writing now would drop whoever is in it
+    except OSError as e:
+        print(f"opt-out change not saved: {e}", flush=True)
+        return False
+    return save_json(OPTOUT_FILE, sorted(ids | {user_id} if out else ids - {user_id}))
 
 
 def opted_out(m):
@@ -2464,7 +2488,8 @@ def run_command(m, history):
     if verb == "/collect":
         return collect_command(m, cmd)
     if verb in ("/optout", "/optin"):
-        set_opted_out(m["author"]["id"], verb == "/optout")
+        if not set_opted_out(m["author"]["id"], verb == "/optout"):
+            return "```\n⎿ Couldn't save that, try again in a bit\n```"
         if verb == "/optout":
             return "```\n⎿ Opted out. Fable 6.7 won't reply to or react to you anymore\n  /optin to undo\n```"
         return "```\n⎿ Opted back in\n```"
