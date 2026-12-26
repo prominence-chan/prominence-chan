@@ -4613,6 +4613,7 @@ threading.Thread(target=upkeep_worker, daemon=True).start()
 # --- self-updates: selfupdate.py restart leaves a request; carried out once nothing is running ---
 RESTART_FILE = config.data("restart_request.json")
 TRIAL_FILE = config.data("restart_trial.json")  # supervise.py rolls back if the new code dies soon
+task_turns = set()  # work-mode turns from request to posted reply (see in_guild)
 
 
 def restart_watcher():
@@ -4628,7 +4629,8 @@ def restart_watcher():
             busy = bool(dm_busy or dm_pending)
         # side_procs: parallel owner/server agents still working would otherwise be cut off mid-reply
         if (busy or owner_proc or any(p.poll() is None for p in list(side_procs))
-                or workflow_proc or workflow_wrapup or server_proc or guest_running or os.path.exists(ASK_FILE)):
+                or workflow_proc or workflow_wrapup or server_proc or guest_running or os.path.exists(ASK_FILE)
+                or task_turns):  # an agent that has exited may still have its answer being reworded and posted
             continue
         try:
             with open(RESTART_FILE) as f:
@@ -5620,9 +5622,21 @@ def finish_bit(bit):
 
 
 def in_guild(guild, fn, *args):
-    """Run fn in a new thread's context for `guild` (the thread-local doesn't carry over)."""
+    """Run a work-mode turn (its message comes first in args) in a new thread's context for `guild` (the
+    thread-local doesn't carry over). A restart waits until it's over."""
     here.guild = guild
-    return fn(*args)
+    turn = object()
+    task_turns.add(turn)
+    try:
+        return fn(*args)
+    except Exception:
+        # a crashed turn never gets to its own finish_thread_task: left "running", it would swallow every
+        # later message as a steer
+        if thread_tasks.get(args[0]["id"], {}).get("running"):
+            finish_thread_task(args[0]["id"])
+        raise
+    finally:
+        task_turns.discard(turn)
 
 
 summons_seen = set()   # message ids handed to elsewhere_queue by this process
@@ -6964,7 +6978,7 @@ while True:
             # the owner's messages up to the task are its context now; other people's still get the usual chance
             pending_chat = [m for m in pending_chat if m["author"]["id"] != ADMIN_ID
                             or int(m["id"]) > int(task["id"])]
-            threading.Thread(target=server_turn, args=(task, history), daemon=True).start()
+            threading.Thread(target=in_guild, args=(GUILD, server_turn, task, history), daemon=True).start()
     # general replies: at most one check every REPLY_EVERY seconds, only if there's something new;
     # pings and "!" skip the wait. monotonic: a wall-clock jump once froze replies for hours
     urgent = any(forced(m) for m in pending_chat)

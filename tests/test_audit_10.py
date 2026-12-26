@@ -76,7 +76,7 @@ class TestTaskThreads(unittest.TestCase):
                 json.dump(obj, f)
         self.b = load({"running_tasks", "steer_running", "start_thread_task", "thread_steer", "thread_followup",
                        "finish_thread_task", "in_guild"},
-                      json=json, os=os, time=time, uuid=uuid, call=call, save_json=save,
+                      task_turns=set(), json=json, os=os, time=time, uuid=uuid, call=call, save_json=save,
                       threading=types.SimpleNamespace(Thread=FakeThread), thread_lock=threading.Lock(),
                       dm_lock=threading.Lock(), thread_tasks={}, save_thread_tasks=lambda: None,
                       config=types.SimpleNamespace(data=lambda n: os.path.join(self.d, n)),
@@ -147,6 +147,50 @@ class TestTaskThreads(unittest.TestCase):
         self.assertTrue(b["thread_steer"](dict(late, member={"roles": ["r1"]})))
         b["finish_thread_task"]("100")
         self.assertEqual(len(FakeThread.started), 1)
+
+    def test_crashed_turn_isnt_running_forever(self):
+        """Otherwise every later message in the channel or thread is "handed" to a run that doesn't exist."""
+        b = self.b
+
+        def turn(m, history, channel):
+            b["start_thread_task"](m["id"], "s", channel, "guest")
+            raise FileNotFoundError("agent")
+        with self.assertRaises(FileNotFoundError):
+            b["in_guild"]("9", turn, msg(120), [], "50")
+        self.assertEqual(b["running_tasks"]("50"), [])
+
+    def test_restart_waits_for_the_reply_to_be_posted(self):
+        """The agent has exited but its answer is still being reworded and sent."""
+        class Stop(BaseException):
+            pass
+
+        path = os.path.join(self.d, "restart.json")
+        with open(path, "w") as f:
+            f.write("{}")
+        exits, naps = [], []
+
+        def sleep(s):
+            naps.append(s)
+            if len(naps) % 2 == 0:
+                raise Stop
+
+        def leave(code):
+            exits.append(code)
+            raise Stop
+        fake_os = types.SimpleNamespace(environ={"PROMINENCE_SUPERVISED": "1"}, path=os.path, replace=os.replace, _exit=leave)
+        w = load({"restart_watcher"}, os=fake_os, time=types.SimpleNamespace(sleep=sleep), json=json, dm_lock=threading.Lock(),
+                 dm_busy=None, dm_pending={}, owner_proc=None, side_procs=set(), workflow_proc=None, workflow_wrapup=False,
+                 server_proc=None, guest_running=0, ASK_FILE=path + ".ask", RESTART_FILE=path, TRIAL_FILE=path + ".trial",
+                 gateway=[None], task_turns=self.b["task_turns"], print=lambda *a, **k: None)
+
+        def check():
+            naps.clear()
+            with self.assertRaises(Stop):
+                w["restart_watcher"]()
+        self.b["in_guild"]("9", lambda m: check(), msg(121))
+        self.assertEqual(exits, [])
+        check()
+        self.assertEqual(exits, [75])
 
 
 class TestBang(unittest.TestCase):
