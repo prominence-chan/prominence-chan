@@ -1,6 +1,6 @@
 """State files next to the chat workers: pending bits, scripted replies and troll strikes survive a full disk,
 a malformed file and two runs ending at once. Functions are lifted out of bot.py (importing it starts the bot)."""
-import ast, json, os, queue, re, tempfile, threading, time, types, unittest
+import ast, json, os, re, tempfile, threading, time, types, unittest
 
 HERE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 TREE = ast.parse(open(os.path.join(HERE, "bot.py")).read())

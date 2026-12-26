@@ -7,7 +7,6 @@ sys.path.insert(0, HERE)
 TMP = tempfile.mkdtemp(prefix="audit21_")
 os.environ.update(PROMINENCE_DATA_DIR=TMP, DISCORD_TOKEN="fake", PROMINENCE_OWNER_ID="1",
                   PROMINENCE_MAIN_CHANNEL_ID="10")
-import config  # noqa: E402
 import dm, discord_react, discord_read, mod, send  # noqa: E402,E401
 
 
