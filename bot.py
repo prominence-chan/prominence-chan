@@ -6288,6 +6288,9 @@ def status_check():
         general=fmt(msgs), hours=hours, stats=stats, current=status["text"] or "(none)",
         previous=", ".join(f'"{h}"' for h in status["history"]) or "(none)",
         style=STATUS_STYLE[MODE])).strip()
+    if not out:
+        print("status: no answer from the model, kept", flush=True)
+        return  # an outage, not a KEEP: leave the material for next time
     status["checked_id"], status["dm_lines"] = msgs[-1]["id"], len(dm_lines)
     first = (out.splitlines() or [""])[0]
     cleaned = None if first.upper().startswith("KEEP") else clean_status(first)
@@ -6385,7 +6388,7 @@ def session_timeline(plan):
         steps = [("In Menus", r(30, 90)), ("Competitive · In Queue", r(60, 240)),
                  ("Competitive · Agent Select", 80)]
         us = them = 0
-        while max(us, them) < 13:
+        while max(us, them) < 13 or abs(us - them) < 2:  # overtime is won by two
             steps.append((f"Competitive · {where} · {us} - {them}", r(80, 130)))
             if random.random() < 0.5:
                 us += 1

@@ -67,20 +67,36 @@ class TestIdeaWatch(unittest.TestCase):
 
 
 class TestStatusCheck(unittest.TestCase):
-    def test_torn_dm_log_line_does_not_block_checks(self):
-        d = tempfile.mkdtemp(prefix="audit13_")
-        log = os.path.join(d, "dm_log.jsonl")
+    def check(self, dm_log, answer):
+        log = os.path.join(tempfile.mkdtemp(prefix="audit13_"), "dm_log.jsonl")
         with open(log, "w") as f:
-            f.write('{"user": "torn\n' + json.dumps({"user": "u1"}) + "\n")
+            f.write(dm_log)
         status = {"text": "", "history": [], "checked_id": None, "dm_lines": 0}
-        ask = mock.Mock(return_value="KEEP")
+        ask = mock.Mock(return_value=answer)
         ns = load(["status_check", "_json_or_none"], status=status, DM_LOG=log, ask=ask, BOT_ID="b",
                   recent=lambda n: [msg(i) for i in range(1, 31)], pinged=lambda m: False, fmt=lambda ms: "",
                   snowflake_time=lambda i: time.time(), STATUS_PROMPT="{stats}", STATUS_STYLE={"m": ""}, MODE="m",
                   clean_status=lambda t: t, set_status=mock.Mock(), save_status=mock.Mock())
         ns["status_check"]()
+        return status, ask
+
+    def test_torn_dm_log_line_does_not_block_checks(self):
+        status, ask = self.check('{"user": "torn\n' + json.dumps({"user": "u1"}) + "\n", "KEEP")
         self.assertIn("1 DMs answered from 1 people", ask.call_args.args[0])
-        self.assertEqual(status["dm_lines"], 2)
+        self.assertEqual((status["checked_id"], status["dm_lines"]), ("30", 2))
+
+    def test_model_outage_keeps_the_material_for_next_time(self):
+        status, _ = self.check(json.dumps({"user": "u1"}) + "\n", "")
+        self.assertEqual((status["checked_id"], status["dm_lines"]), (None, 0))
+
+
+class TestSessionTimeline(unittest.TestCase):
+    def test_valorant_overtime_is_won_by_two(self):
+        rolls = [0.0, 1.0] * 12 + [0.0] * 5  # 12 - 12, then one side pulls ahead
+        rng = mock.Mock(uniform=lambda a, b: a, random=mock.Mock(side_effect=rolls))
+        ns = load(["session_timeline"], random=rng, PLAYING=0, LISTENING=2)
+        states = [s[2] for s in ns["session_timeline"]({"kind": "valorant", "map": "Bind"})]
+        self.assertEqual(states[-2], "Competitive · Bind · 14 - 12")
 
 
 if __name__ == "__main__":
