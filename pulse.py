@@ -197,8 +197,9 @@ def consecutive_skips(w):
         if (h.get("note") or "").startswith(SKIP_PREFIXES):
             n += 1
         else:
-            break
-    return n
+            return n
+    # nothing but skips left: the history is trimmed, so the streak finish() keeps may be longer
+    return max(n, w.get("skip_streak") or 0)
 
 
 def last_real_run(w):
@@ -206,7 +207,7 @@ def last_real_run(w):
     for h in reversed(w.get("history", [])):
         if not (h.get("note") or "").startswith(SKIP_PREFIXES):
             return h.get("time") or 0
-    return 0
+    return w.get("last_real") or 0  # trimmed out of the history by a long run of skips
 
 
 def must_force(w, now=None):
@@ -223,7 +224,9 @@ def must_force(w, now=None):
 
 # --- change fingerprints -----------------------------------------------------------------------
 _VOLATILE = re.compile(r"\b(\d+(\.\d+)?\s*(s|sec|secs|seconds|m|min|mins|minutes|h|hrs|hours) ago|"
-                       r"generated ?at[^\n]*|checked ?through[^\n]*|\d{1,2}:\d{2}:\d{2})\b", re.I)
+                       r"\d{1,2}:\d{2}:\d{2})\b|"
+                       # a JSON field: only its value, since compact JSON has the real data on the same line
+                       r"\b(generated ?at|checked ?through)(\"\s*:\s*(\"[^\"\n]*\"|[^\s,}\]]+)|[^\n]*)", re.I)
 
 
 def fingerprint(text):
@@ -236,6 +239,8 @@ def fp_check(key, h, wid=None, now=None):
     """True if `h` matches the fingerprint from the last real run for `key`. Records `h` as pending (committed by
     commit_fingerprints only after the model run that saw it finished, so a failed run doesn't hide the change)."""
     now = now or time.time()
+    if wid:  # per workflow: one that uses the same key mustn't hide a change this one hasn't seen
+        key = f"{wid}:{key}"
     with locked(STATE, {}) as st:
         e = st.setdefault(key, {})
         same = e.get("hash") == h
@@ -253,7 +258,7 @@ def commit_fingerprints(wid):
                 e["committed"] = time.time()
 
 
-DUE_RE = re.compile(r"^\s*(DUE|CHECK|EXAM):\s*(\d{4}-\d{2}-\d{2}(?:[ T]\d{1,2}:\d{2})?)\s*(.*)$", re.I | re.M)
+DUE_RE = re.compile(r"^\s*(DUE|CHECK|EXAM):[ \t]*(\d{4}-\d{2}-\d{2}(?:[ T]\d{1,2}:\d{2})?)[ \t]*(.*)$", re.I | re.M)
 
 
 def _ts(s):
@@ -366,8 +371,9 @@ def intent_slug(s):
 def validate_followup(fu, now=None):
     """(clean dict, "") or (None, why). check_at >= now+30m, <= 30 days; expires_at after check_at, <= 30 days."""
     now = now or time.time()
-    key = intent_slug(fu.get("key") or fu.get("intent_key") or "")
-    q = (fu.get("question") or fu.get("task") or "").strip()
+    # str(): model output, and a crash here comes after the text was sent but before the run is recorded
+    key = intent_slug(str(fu.get("key") or fu.get("intent_key") or ""))
+    q = str(fu.get("question") or fu.get("task") or "").strip()
     if not key or not q:
         return None, "needs key and question"
     ca = _ts(str(fu.get("check_at") or ""))
@@ -378,7 +384,7 @@ def validate_followup(fu, now=None):
     if ca > now + 30 * 86400:
         return None, "check_at more than 30 days out"
     ea = _ts(str(fu.get("expires_at") or "")) or ca + 86400
-    if ea < ca:
+    if ea <= ca:  # expiring right at check_at would prune it before it runs
         ea = ca + 3600
     ea = min(ea, now + 30 * 86400)
     return {"key": key, "question": q[:1500], "check_at": ca, "expires_at": ea}, ""
@@ -571,8 +577,8 @@ def split_output(text, ids):
     for l in (text or "").strip().splitlines():
         s = l.strip()
         m = TAGGED.match(s)
-        if m and m.group(2) in per:
-            per[m.group(2)][m.group(1).upper()].append(m.group(3).strip())
+        if m and m.group(2).lower() in per:
+            per[m.group(2).lower()][m.group(1).upper()].append(m.group(3).strip())
             continue
         hit = False
         for k in plain:
@@ -639,22 +645,14 @@ def json_in(text):
     if not text:
         return None
     t = re.sub(r"^```(?:json)?\s*|\s*```$", "", text.strip(), flags=re.M)
-    pairs = sorted((("{", "}"), ("[", "]")), key=lambda oc: t.find(oc[0]) if t.find(oc[0]) != -1 else 10 ** 9)
-    for opener, closer in pairs:  # whichever comes first: an array of objects stays an array
+    openers = sorted("{[", key=lambda o: t.find(o) if t.find(o) != -1 else 10 ** 9)
+    for opener in openers:  # whichever comes first: an array of objects stays an array
         i = t.find(opener)
         while i != -1:
-            depth = 0
-            for j in range(i, len(t)):
-                if t[j] == opener:
-                    depth += 1
-                elif t[j] == closer:
-                    depth -= 1
-                    if depth == 0:
-                        try:
-                            return json.loads(t[i:j + 1])
-                        except ValueError:
-                            break
-            i = t.find(opener, i + 1)
+            try:  # a real parse, not bracket counting: strings may contain brackets
+                return json.JSONDecoder().raw_decode(t, i)[0]
+            except ValueError:
+                i = t.find(opener, i + 1)
     return None
 
 

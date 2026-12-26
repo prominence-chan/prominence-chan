@@ -270,7 +270,12 @@ def finish(wid, note, sent, now=None, usage=None, skip=False):
         h = {"time": now, "sent": sent, "note": note}
         if usage:
             h["usage"] = {k: usage[k] for k in ("cost", "turns", "model", "tier") if usage.get(k) is not None}
+        import pulse
+        streak = pulse.consecutive_skips(w) + 1
         w.setdefault("history", []).append(h)
+        # the skip guard needs these even after a long run of skips pushed the last real run out of the history
+        w["skip_streak"] = streak if note and note.startswith(pulse.SKIP_PREFIXES) else 0
+        w["last_real"] = pulse.last_real_run(w)
         w["history"] = w["history"][-KEEP_RUNS:]
         s = w["schedule"]
         if skip and ("at" in s or "on" in s):

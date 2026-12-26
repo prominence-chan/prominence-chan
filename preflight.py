@@ -26,7 +26,7 @@ Memo lines these read (a run writes them into its memo with `workflows.py state`
   EXAM: 2026-12-02 08:00 driving test      a dated event `soon` looks for
 --wid defaults to $PREFLIGHT_WID (the bot sets it, and $PREFLIGHT_LAST_REAL: when the model last really ran).
 """
-import os, re, subprocess, sys, time
+import os, re, shlex, subprocess, sys, time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
@@ -56,10 +56,19 @@ def _memo(wid):
 
 def _sh(cmd, timeout=60):
     try:
-        r = subprocess.run(["/bin/sh", "-c", cmd], capture_output=True, text=True, timeout=timeout, cwd=HERE)
+        r = subprocess.run(["/bin/sh", "-c", cmd], capture_output=True, text=True, errors="replace", timeout=timeout,
+                           cwd=HERE)
         return (r.stdout or "") + (r.stderr or "")
     except subprocess.TimeoutExpired:
         return f"(timed out: {cmd[:80]})"
+
+
+def _cmd(words):
+    """The shell command after `--`: one word is a whole command line; several were already split by the outer shell,
+    so they're quoted again (except bare operators like '|') or an argument with spaces would fall apart."""
+    if len(words) < 2:
+        return "".join(words)
+    return " ".join(a if re.fullmatch(r"\d*[<>|&;]+\d*", a) else shlex.quote(a) for a in words)
 
 
 def pulse_duration(s):
@@ -93,7 +102,7 @@ def cmd_soon(args, now=None):
     cmd = ""
     if "--" in args:
         i = args.index("--")
-        args, cmd = args[:i], " ".join(args[i + 1:])
+        args, cmd = args[:i], _cmd(args[i + 1:])
     vals = {_opt(args, k) for k in ("--wid", "--tags", "--words")}
     window = pulse_duration(next((a for a in args if not a.startswith("-") and a not in vals), "36h"))
     wid = _opt(args, "--wid") or os.environ.get("PREFLIGHT_WID")
@@ -102,7 +111,8 @@ def cmd_soon(args, now=None):
     # memo lines carry exact times and DUE lines name anything due, so they count whatever words they use
     memo = [l for l in lines if l.startswith(("memo EXAM", "memo DUE"))]
     hits = pulse.exam_hits([l for l in lines if l not in memo], now, window, _opt(args, "--words"))
-    hits += pulse.exam_hits(memo, now, window, r".")
+    # only the item's own date (memo KIND date time): its text may mention other days
+    hits += [l for l in memo if pulse.exam_hits([" ".join(l.split()[:4])], now, window, r".")]
     # a memo line whose time already passed today doesn't count
     hits = [h for h in hits if not (h.startswith("memo ") and _memo_ended(h, now))]
     if not hits:
@@ -126,7 +136,7 @@ def cmd_unchanged(args, now=None):
         print("usage: preflight.py unchanged <key> [...] -- <shell cmd>")
         return 2
     i = args.index("--")
-    head, cmd = args[:i], " ".join(args[i + 1:])
+    head, cmd = args[:i], _cmd(args[i + 1:])
     key = head[0]
     wid = _opt(head, "--wid") or os.environ.get("PREFLIGHT_WID")
     try:
