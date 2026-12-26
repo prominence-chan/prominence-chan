@@ -975,15 +975,23 @@ ANIME_BUTT_IN_CHANCE = 0.25   # the anime-girl style is chattier
 QUIET_NUDGE = "Nobody is talking to you directly, so stay quiet."
 
 
+def mentions_word(text, word):
+    """Whether `text` says `word` as its own word (or its plural): "bot" isn't in "both" or "bottom"."""
+    return bool(re.search(rf"(?<!\w){re.escape(word)}s?(?!\w)", text, re.I))
+
+
 def engagement(new_msgs, history):
     """Tell the model whether it's part of the conversation, and whether to butt in if not."""
-    names = ["fable", "claude", "bot", *NAME_WORDS, f"<@{BOT_ID}>", f"<@!{BOT_ID}>"]
+    names = ["fable", "claude", *NAME_WORDS, f"<@{BOT_ID}>", f"<@!{BOT_ID}>"]
     if imitating:
         names += [imitating["target"].lower()]
     ours = {m["id"] for m in history if m["author"]["id"] == BOT_ID}
     recent_ours = any(m["author"]["id"] == BOT_ID for m in history[-6:])
-    named = any(any(n in (m.get("content") or "").lower() for n in names) for m in new_msgs)
-    replied_to_us = any((m.get("referenced_message") or {}).get("id") in ours for m in new_msgs)
+    named = any(any(n in (m.get("content") or "").lower() for n in names)
+                or mentions_word(m.get("content") or "", "bot") for m in new_msgs)
+    # by author too: the message they're answering may be older than the history window
+    replied_to_us = any(ref.get("id") in ours or (ref.get("author") or {}).get("id") == BOT_ID
+                        for ref in ((m.get("referenced_message") or {}) for m in new_msgs))
     # it spoke among the few messages just before these, within the last 5 minutes
     before = [m for m in history if int(m["id"]) < int(new_msgs[0]["id"])][-4:] if new_msgs else []
     # (slash-command output, always a code block, isn't the bot taking part in the conversation)
@@ -1173,7 +1181,8 @@ def gate(history, nudge, new_count=1, images=()):
         known_as = f"{NAMES[MODE]}, {', '.join(NAME_WORDS)}, fable, \"the bot\""
         prompt = GATE.format(known_as=known_as, nudge=nudge, admin=admin, pace=pace, doing=doing,
                              history=history)
-    out_path = os.path.join(tempfile.gettempdir(), f"fable_gate_{os.getpid()}.txt")
+    # per thread: each server's chat runs its own gate, and a shared file would mix up their verdicts
+    out_path = os.path.join(tempfile.gettempdir(), f"fable_gate_{os.getpid()}_{threading.get_ident()}.txt")
     try:
         if os.path.exists(out_path):
             os.remove(out_path)
@@ -1221,9 +1230,9 @@ def _decide(history, new_msgs, earlier=""):
         out = ask(IMITATE.format(history=earlier + fmt(history), target=imitating["target"],
                                  engagement=nudge + (IMAGES_NOTE if images else ""),
                                  samples=imitating["samples"], **imitating["stats"]), images, tagged=True)
-        if out.strip().upper().startswith("SKIP"):
+        if is_skip(out):
             return []
-        lines = [l for l in split_messages(out) if l.upper() != "SKIP"][:3]
+        lines = [l for l in split_messages(out) if not is_skip(l)][:3]
         # models over-use emoji; keep them only about as often as the person really does
         rate = imitating["stats"]["emoji_rate"]
         lines = [l if random.random() < rate * 1.2 else (EMOJI.sub("", l).strip() or l) for l in lines]
@@ -1244,9 +1253,16 @@ def _decide(history, new_msgs, earlier=""):
     out = take_context(out)
     out = take_react(out, new_msgs, history)
     out = take_timeout(out, new_msgs, history)
-    if not out or out.upper().startswith("SKIP"):
+    if not out or is_skip(out):
         return []
-    return split_messages(out)[:2]
+    return [l for l in split_messages(out) if not is_skip(l)][:2]
+
+
+def is_skip(out):
+    """Whether a reply is the model's SKIP (alone on its first line, or in capitals with a reason after it),
+    rather than a message that happens to start with the word ("skip that one")."""
+    first = (out.strip().splitlines() or [""])[0]
+    return bool(re.fullmatch(r"\W*skip\W*", first, re.I) or re.match(r"\W*SKIP\b", first))
 
 
 def split_messages(out, limit=1900):
@@ -1293,7 +1309,7 @@ def take_timeout(out, new_msgs, history):
         m = re.match(r"\s*`?TIMEOUT:\s*(.+?)\s+(\d+(?:\.\d+)?)\s*(?:m|min|minutes?)?`?\s*$", line, re.I)
         if m:
             want = (m.group(1).strip().lstrip("@"), float(m.group(2)))
-        else:
+        elif not re.match(r"\s*`?TIMEOUT:", line):  # one without usable minutes is still not for the chat
             keep.append(line)
     rest = "\n".join(keep).strip()
     if not want or not new_msgs or any(m.get("guild_id") not in (None, GUILD) for m in new_msgs):
