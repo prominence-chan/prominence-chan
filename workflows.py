@@ -437,7 +437,9 @@ def told(days=7, since=None):
                 out.append(e)
     except OSError:
         pass
-    return out
+    # a text held overnight is logged again when it really goes out: list it once, at that time
+    sent = {(e.get("source"), e.get("text")): e["time"] for e in out if not e.get("queued")}
+    return [e for e in out if not (e.get("queued") and sent.get((e.get("source"), e.get("text")), 0) >= e["time"])]
 
 
 def slug(name, taken):

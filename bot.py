@@ -788,6 +788,12 @@ def text_files(msgs, budget=60000):
     for m in msgs:
         for x in (m.get("referenced_message"), m):
             if x and x.get("id") and x["id"] not in seen:
+                # quoting someone doesn't undo their "?", /optout or place on the ignore list. (Replying to your
+                # own file is fine: you were let in, and in DMs only the "?" counts)
+                who = (x.get("author") or {}).get("id")  # Discord always sends one
+                own = who == (m.get("author") or {}).get("id")
+                if x is not m and who and (hidden(x, dm=own) or not own and opted_out(x)):
+                    continue
                 seen.add(x["id"])
                 expanded.append(x)
     wanted = [(m, k, a) for m in expanded for k, a in enumerate(m.get("attachments", []))
@@ -3040,7 +3046,8 @@ def owner_turn(channel, batch, retried=False, side=False):
         seen = float(open(OWNER_SEEN_FILE).read().strip())
     except (OSError, ValueError):
         seen = time.time() - 86400
-    news = [e for e in wf.told(since=seen) if e["source"] != "owner"] if not side else []
+    # (one still held overnight isn't sent yet: it's news once it really goes out)
+    news = [e for e in wf.told(since=seen) if e["source"] != "owner" and not e.get("queued")] if not side else []
     if not side:
         with open(OWNER_SEEN_FILE, "w") as f:
             f.write(str(time.time()))
