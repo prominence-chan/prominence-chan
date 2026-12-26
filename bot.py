@@ -3907,6 +3907,8 @@ def flush_queued_texts():
     for e in pulse.take_flushable(time.time(), owner_last_active()):
         try:
             send_dm(owner_dm_channel, e["text"])
+            # logged again at the real send time: that's when the owner's reaction window starts
+            wf.log_sent(e["source"], e["text"], topic=e.get("topic"))
             print(f"queued text from {e['source']} sent: {e['text'][:80]!r}", flush=True)
         except Exception as ex:
             print("queued text send error:", repr(ex), flush=True)
@@ -3983,7 +3985,7 @@ def run_group(group):
             if (api_failed(text) or api_failed(why)) and wf.retry(wid, note):
                 print(f"workflow {wid}: outage ({why[:80]!r}), retrying in 20m", flush=True)
                 continue
-            wf.finish(wid, note, False, usage=usage)
+            wf.finish(wid, note, False, usage=pulse_share(usage, len(group)))
             pulse.log_usage(wid, "budget" if killed else "run", usage=pulse_share(usage, len(group)), tier=tier,
                             model=model, note=note)
         print(f"workflow {label}: failed ({why[:100]})", flush=True)
@@ -4014,7 +4016,9 @@ def run_group(group):
         if not text:
             send = False
         if send:
-            how = deliver(text, f"workflow {label}", topics[0] if topics else None, urgent)
+            # a muted topic didn't get this text sent, so the reaction to it belongs to one that did
+            live = [t for t in topics if t not in muted] or topics
+            how = deliver(text, f"workflow {label}", live[0] if live else None, urgent)
     fus = []
     for wid in ids:
         raw = per[wid]["FOLLOWUP"] + (plain["FOLLOWUP"] if wid == ids[0] else [])
@@ -4162,7 +4166,8 @@ got, how much you got back and from what, where it stands now, and anything big 
 def start_disk_agent(level, free, rate):
     """Schedule a one-off cleanup agent for a crossed disk mark. False if it couldn't be started."""
     ws = wf.load()["workflows"]
-    if any(w["id"].startswith("disk-clean") and not w.get("finished") for w in ws.values()):
+    if any(w["id"].startswith("disk-clean") and not w.get("finished") and w.get("enabled", True)  # paused: won't run
+           for w in ws.values()):
         return True  # one's already on it
     task = DISK_TASK.format(mark=DISK_LEVELS[level], free=free, rate=max(rate, 0))
     r = subprocess.run([sys.executable, os.path.join(HERE, "workflows.py"), "add", task, "--name", "disk-clean",
@@ -4286,13 +4291,13 @@ def time_snowflake(t):
 
 
 def owner_msgs_between(start, end, limit=100):
-    """The owner's DM messages to the bot between two times, oldest first."""
+    """The owner's DM messages to the bot between two times, oldest first. None if they couldn't be fetched."""
     if not owner_dm_channel:
         return []
     msgs = call("GET", f"https://discord.com/api/v10/channels/{owner_dm_channel}/messages"
-                       f"?after={time_snowflake(start)}&limit={limit}") or []
+                       f"?after={time_snowflake(start)}&limit={limit}")
     if not isinstance(msgs, list):
-        return []
+        return None
     return sorted((m for m in msgs if m.get("author", {}).get("id") == ADMIN_ID
                    and start <= snowflake_time(m["id"]) <= end), key=lambda m: int(m["id"]))
 
@@ -4310,10 +4315,12 @@ def classify_reactions(now=None):
     for e in wf.told(0.25):
         if not e.get("source", "").startswith("workflow") or now - e["time"] < REACTION_WINDOW:
             continue
-        if pulse.classified(e["time"]):
+        if e.get("queued") or pulse.classified(e["time"]):  # held overnight: judged by its entry from the real send
             continue
         topic = e.get("topic") or ""
         replies = owner_msgs_between(e["time"], e["time"] + REACTION_WINDOW)
+        if replies is None:  # network blip: not the same as no reply, look again next pass
+            continue
         rec = {"time": now, "sent_time": e["time"], "source": e["source"], "topic": topic, "text": e["text"][:300]}
         if not replies:
             rec["verdict"] = "ignored"
@@ -4322,6 +4329,8 @@ def classify_reactions(now=None):
             word, usage = pulse.cheap(pulse.REACTION_PROMPT.format(topic=topic or "?", sent=e["text"][:1200],
                                                                    reply=said, mins=REACTION_WINDOW // 60),
                                       timeout=60, prefer="haiku")
+            if not word:  # models down: a decline logged as "other" would never mute its topic, so retry next pass
+                continue
             rec.update(verdict=pulse.parse_reaction(word), reply=said[:300])
             pulse.log_usage("owner-feedback", "review", usage=usage, model=usage.get("model"), note=rec["verdict"])
             if rec["verdict"] == "declined" and topic:
@@ -4351,6 +4360,10 @@ def extract_memories(now=None):
         return
     msgs = sorted(msgs, key=lambda m: int(m["id"]))
     owner = [m for m in msgs if m.get("author", {}).get("id") == ADMIN_ID]
+    if not owner and len(msgs) >= 100:  # a full page of only the bot: step past it, or every pass gets it again
+        with pulse.locked(pulse.MEMORY_STATE, {}) as s:
+            s["last_id"] = msgs[-1]["id"]
+        return
     if now - snowflake_time(msgs[-1]["id"]) < MEMORY_IDLE or not owner:
         return
     if len(owner) < MEMORY_MIN_MSGS and now - st.get("time", 0) < MEMORY_MAX_WAIT:
@@ -4407,7 +4420,8 @@ def weekly_review(now=None, force=False):
     lt = time.localtime(now)
     if not force and (now - st.get("time", 0) < REVIEW_EVERY - 6 * 3600 or lt.tm_wday != 6 or lt.tm_hour < 18):
         return
-    sent = [e for e in wf.told(7) if e.get("source", "").startswith("workflow")]
+    # a text held overnight has a second entry from when it really went out
+    sent = [e for e in wf.told(7) if e.get("source", "").startswith("workflow") and not e.get("queued")]
     if not sent:
         return
     verdicts = {round(r["sent_time"]): r for r in pulse.reactions(8)}
