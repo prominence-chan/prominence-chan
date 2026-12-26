@@ -63,11 +63,16 @@ def load():
 
 
 # --- schedules ------------------------------------------------------------------------------------
+DURATION = re.compile(r"(\d+(?:\.\d+)?)\s*(s(?:ec(?:ond)?s?)?|m(?:in(?:ute)?s?)?|h(?:(?:ou)?rs?)?|d(?:ays?)?|"
+                      r"w(?:(?:ee)?ks?)?)(?![a-z])")
+
+
 def parse_duration(s):
     total = 0
-    for num, unit in re.findall(r"(\d+(?:\.\d+)?)\s*([smhdw])", s.lower()):
-        total += float(num) * {"s": 1, "m": 60, "h": 3600, "d": 86400, "w": 604800}[unit]
-    if not total:
+    for num, unit in DURATION.findall(s.lower()):
+        total += float(num) * {"s": 1, "m": 60, "h": 3600, "d": 86400, "w": 604800}[unit[0]]
+    # anything left over was misread: "1h30" isn't 1h and "1 month" isn't 1 minute
+    if not total or re.sub(r"\band\b|[\s,]", "", DURATION.sub(" ", s.lower())):
         raise ValueError(f"can't read duration {s!r} (try 45m, 2h, 1d12h)")
     return total
 
@@ -255,15 +260,20 @@ def reframe(skew):
     return shift
 
 
-def finish(wid, note, sent, now=None, usage=None, skip=False):
+def finish(wid, note, sent, now=None, usage=None, skip=False, ran=None):
     """Record a run and schedule the next one (or retire the workflow). `skip`: a zero-LLM/triage skip, which
-    doesn't count towards --times and keeps event/one-off workflows waiting instead of ending them."""
+    doesn't count towards --times and keeps event/one-off workflows waiting instead of ending them. `ran`: the
+    workflow as it was when the run started, to tell what changed during the run."""
     now = now or time.time()
     with store() as data:
         w = data["workflows"].get(wid)
         if not w:
             return
-        if not skip:
+        seen = ran or w
+        # rescheduled during the run (often by the run itself): this run was the old schedule's, so it doesn't
+        # count against the new one, which would end a one-off before its new time
+        rearmed = w.get("rearmed", 0) != seen.get("rearmed", 0)
+        if not skip and not rearmed:
             w["runs"] = w.get("runs", 0) + 1
         w.pop("retries", None)
         w["last_run"] = now
@@ -278,6 +288,8 @@ def finish(wid, note, sent, now=None, usage=None, skip=False):
         w["last_real"] = pulse.last_real_run(w)
         w["history"] = w["history"][-KEEP_RUNS:]
         s = w["schedule"]
+        if rearmed:
+            return
         if skip and ("at" in s or "on" in s):
             # a one-off/event whose preflight said 'not yet': look again in `recheck` (default 30 min) until it
             # expires, rather than retiring it unrun
@@ -285,13 +297,17 @@ def finish(wid, note, sent, now=None, usage=None, skip=False):
             if w.get("until") and w["next_run"] > w["until"]:
                 w["next_run"] = None
         elif "on" in s:
-            w["next_run"] = None
+            if w.get("triggers", 0) == seen.get("triggers", 0):  # else triggered again meanwhile: that run is due
+                w["next_run"] = None
             if not (w.get("times") and w.get("runs", 0) < w["times"]):
+                w["next_run"] = None
                 w["enabled"] = False
                 w["finished"] = now
             return
         else:
-            w["next_run"] = next_after(w, now, data.get("frame", 0))
+            # a cron run pulled forward into a batch was that slot's run: don't do the slot again
+            after = max(now, ran.get("next_run") or 0) if ran and "cron" in s else now
+            w["next_run"] = next_after(w, after, data.get("frame", 0))
         if not w["next_run"]:
             w["enabled"] = False
             w["finished"] = now
@@ -304,7 +320,7 @@ def trigger(wid, now=None):
         w = data["workflows"].get(wid)
         if not w or w.get("finished"):
             return False
-        w["enabled"], w["next_run"] = True, now
+        w["enabled"], w["next_run"], w["triggers"] = True, now, w.get("triggers", 0) + 1
     return True
 
 
@@ -334,6 +350,7 @@ def add_followup(parent, fu, now=None):
         if cur and not cur.get("finished"):
             how = "updated"
             w["history"], w["created"] = cur.get("history", []), cur.get("created", now)
+            w["rearmed"] = cur.get("rearmed", 0) + 1
         w["next_run"] = fu["check_at"]
         ws[wid] = w
     return wid, how
@@ -439,7 +456,8 @@ def _schedule_from(opts):
             raise ValueError("--every must be at least 10m")
         return {"every": every}
     if opts.get("cron"):
-        cron_next(opts["cron"], now)  # validates
+        if not cron_next(opts["cron"], now):  # also validates
+            raise ValueError(f"cron {opts['cron']!r} never matches a date")
         return {"cron": opts["cron"]}
     if opts.get("event"):
         return {"on": "event"}
@@ -505,6 +523,8 @@ def main(argv):
         print(__doc__)
         return 1
     cmd, (opts, rest) = argv[0], _parse(argv[1:])
+    if cmd == "state":  # takes no flags, and a memo can start with dashes
+        opts, rest = {}, argv[1:]
     try:
         if cmd == "add":
             task = opts.get("task") or " ".join(rest) or (sys.stdin.read() if not sys.stdin.isatty() else "")
@@ -531,7 +551,7 @@ def main(argv):
             print("\n".join(_line(w) for w in sorted(ws, key=lambda w: w.get("next_run") or 9e12))
                   or "no workflows")
         elif cmd == "show":
-            w = load()["workflows"].get(rest[0])
+            w = load()["workflows"].get(rest[0]) if rest else None
             if not w:
                 print("no such workflow")
                 return 1
@@ -552,7 +572,7 @@ def main(argv):
                 print(f"  {fmt(h['time'])} {'SENT' if h['sent'] else 'quiet'}{cost}: {h.get('note') or ''}")
         elif cmd == "edit":
             with store() as data:
-                w = data["workflows"].get(rest[0])
+                w = data["workflows"].get(rest[0]) if rest else None
                 if not w:
                     print("no such workflow")
                     return 1
@@ -563,6 +583,7 @@ def main(argv):
                 sched = _schedule_from(opts)
                 if sched:
                     w["schedule"], w["runs"], w["finished"], w["enabled"] = sched, 0, None, True
+                    w["rearmed"] = w.get("rearmed", 0) + 1
                 if opts.get("until"):
                     w["until"] = parse_time(opts["until"]) + 86399
                 if opts.get("times"):
@@ -583,7 +604,8 @@ def main(argv):
                     w["enabled"] = False
                 elif cmd == "resume":
                     w["enabled"], w["finished"] = True, None
-                    w["next_run"] = next_after(w, time.time(), data.get("frame", 0)) or time.time()
+                    if "on" not in w["schedule"]:  # an event one goes back to waiting (or keeps a pending trigger)
+                        w["next_run"] = next_after(w, time.time(), data.get("frame", 0)) or time.time()
                 elif cmd == "rm":
                     del data["workflows"][rest[0]]
                 elif cmd == "run":

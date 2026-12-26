@@ -17,10 +17,10 @@ import config  # noqa: E402
 LOCK = config.data(".promises.lock")  # one check at a time, so the second sees the first's workflow
 LOG = config.data("promises.jsonl")
 OWNER_NOTE = f" ({config.OWNER_NAME})" if config.OWNER_NAME else ""
-SELF = r"(?:i'?ll|i will|ill|i'?m gonna|im gonna|lemme|let me|i can)"
+SELF = r"(?:i['\u2019]?ll|i will|ill|i['\u2019]?m gonna|im gonna|lemme|let me|i can)"
 LATER = (r"(?:after|later|tomorrow|tonight|in the morning|once|when|next time|by (?:mon|tue|wed|thu|fri|sat|sun|"
-         r"tonight|tomorrow|the)|in (?:a|an|\d+) ?(?:bit|min|hour|hr|h\b|day)|check back|circle back|get back|"
-         r"follow up|remind)")
+         r"tonight|tomorrow|the)|in (?:a (?:few|couple(?: of)?)|a|an|\d+) ?(?:bit|min|hour|hr|h\b|day)|"
+         r"check back|circle back|get back|follow up|remind)")
 PROMISE = re.compile(rf"\b{SELF}\b[^.!?\n]{{0,120}}\b{LATER}|\b{LATER}[^.!?\n]{{0,80}}\b{SELF}\b", re.I)
 
 
@@ -70,7 +70,7 @@ def judge(text):
     try:
         plan = json.loads(m.group(0))
         when = wf.parse_time(plan["at"])
-    except (ValueError, KeyError, TypeError):
+    except (ValueError, KeyError, TypeError, AttributeError):  # AttributeError: "at" is null
         return None
     if not plan.get("task") or when < time.time() - 300 or when > time.time() + 14 * 86400:
         return None

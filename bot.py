@@ -4086,7 +4086,7 @@ def run_group(group):
             if (api_failed(text) or api_failed(why)) and wf.retry(wid, note):
                 print(f"workflow {wid}: outage ({why[:80]!r}), retrying in 20m", flush=True)
                 continue
-            wf.finish(wid, note, False, usage=pulse_share(usage, len(group)))
+            wf.finish(wid, note, False, usage=pulse_share(usage, len(group)), ran=p["w"])
             pulse.log_usage(wid, "budget" if killed else "run", usage=pulse_share(usage, len(group)), tier=tier,
                             model=model, note=note)
         print(f"workflow {label}: failed ({why[:100]})", flush=True)
@@ -4143,7 +4143,7 @@ def run_group(group):
         if fus and wid == ids[0]:
             note += f" [follow-ups: {', '.join(fus)}]"
         contributed = send and wants
-        wf.finish(wid, note, bool(contributed), usage=share)
+        wf.finish(wid, note, bool(contributed), usage=share, ran=p["w"])
         pulse.log_usage(wid, "run", sent=contributed, usage=share, tier=tier, model=model, note=note)
         pulse.commit_fingerprints(wid)  # only now: a run that failed doesn't hide the change from the next one
         bump = re.search(r"NEEDS:\s*(mid|high)", note or "", re.I)
