@@ -101,7 +101,7 @@ def chunks(text, cap=MAX_CHUNKS):
 
 # --- indexing -------------------------------------------------------------------------------------
 def _read_doc(path):
-    if path.endswith((".docx", ".rtf")):
+    if path.lower().endswith((".docx", ".rtf")):
         try:
             return subprocess.run(["textutil", "-convert", "txt", "-stdout", path], capture_output=True,
                                   text=True, timeout=30).stdout
@@ -123,7 +123,7 @@ def _doc_files():
 
 NOISE_CWDS = ("/private/var/folders", "/tmp", "/private/tmp", "/var/folders")
 EDIT_TOOLS = {"Edit", "Write", "MultiEdit", "NotebookEdit"}
-PATCH_FILE = re.compile(r"\*\*\* (?:Update|Add|Delete) File: ([^\s\\]+)")  # stops at a JSON-escaped \\n
+PATCH_FILE = re.compile(r"\*\*\* (?:Update|Add|Delete) File: ([^\r\n\\]+)")  # stops at a JSON-escaped \\n
 
 
 def _ts(value):
@@ -356,12 +356,17 @@ def index(quiet=False):
         _drop_source(con, key)
         _add(con, "project", "project " + os.path.basename(p) + "  (" + p.replace(HOME, "~") + ")",
              _project_summary(p), source=key, tags="project")
-    # files that are gone (notes have no source, so they're never touched here)
+    con.commit()  # index_chat may wait on the network: don't lock out a `note` meanwhile
     chats = index_chat(con)
+    # files that are gone (notes have no source, so they're never touched here)
     for (source,) in con.execute("SELECT source FROM seen").fetchall():
         if source not in live and not source.startswith("chatpos:"):
             _drop_source(con, source)
             con.execute("DELETE FROM seen WHERE source=?", (source,))
+    # projects aren't in `seen`: they're redone every run
+    for (source,) in con.execute("SELECT DISTINCT source FROM item WHERE kind = 'project'").fetchall():
+        if source not in live:
+            _drop_source(con, source)
     for (source,) in con.execute("SELECT source FROM sess").fetchall():
         if source not in live:
             con.execute("DELETE FROM sess WHERE source=?", (source,))
@@ -409,7 +414,8 @@ def _snowflake_time(i):
 
 def index_chat(con):
     """Index each conversation (messages in one channel with no 30-min gap) as kind 'chat', redoing
-    only conversations that got new messages since the last run. Returns how many were (re)indexed."""
+    only conversations that got messages since the last run (new ones, or history the crawl has since
+    walked back to). Returns how many were (re)indexed."""
     try:
         with open(CHAT_INDEX) as f:
             msgs = json.load(f)["messages"].values()
@@ -422,9 +428,11 @@ def index_chat(con):
     done = 0
     for channel, ms in by_channel.items():
         ms.sort()
-        row = con.execute("SELECT mtime FROM seen WHERE source=?", ("chatpos:" + channel,)).fetchone()
-        last_seen = int(row[0]) if row else 0
-        if ms[-1][0] <= last_seen:
+        # mtime holds the newest indexed id, size the oldest (0 from before it was kept: redo it all)
+        row = con.execute("SELECT mtime, size FROM seen WHERE source=?", ("chatpos:" + channel,)).fetchone()
+        newest, oldest = row if row and row[1] else (0, 0)
+        # mtime is a float, which rounds ids, so round the other side the same way
+        if float(ms[-1][0]) <= newest and ms[0][0] >= oldest:
             continue
         convos, cur = [], []
         for m in ms:
@@ -437,10 +445,11 @@ def index_chat(con):
             users, chans = _chat_names()
         cname = "#" + chans.get(channel, channel)
         for convo in convos:
-            if convo[-1][0] <= last_seen:
+            if float(convo[-1][0]) <= newest and convo[0][0] >= oldest:
                 continue  # unchanged since the last run
             source = f"chat:{channel}:{convo[0][0]}"
-            _drop_source(con, source)
+            for m in convo:  # it may have been indexed from a later first message, before the backfill
+                _drop_source(con, f"chat:{channel}:{m[0]}")
             mention = lambda m: "@" + users.get(m.group(1), "someone")  # noqa: E731
             lines = [f"{time.strftime('%m-%d %H:%M', time.localtime(_snowflake_time(mid)))} "
                      # the regex stays outside the f-string: python 3.9 rejects backslashes there
@@ -456,7 +465,7 @@ def index_chat(con):
             done += 1
             if done % 200 == 0:
                 con.commit()
-        con.execute("INSERT OR REPLACE INTO seen VALUES(?,?,?)", ("chatpos:" + channel, ms[-1][0], 0))
+        con.execute("INSERT OR REPLACE INTO seen VALUES(?,?,?)", ("chatpos:" + channel, ms[-1][0], ms[0][0]))
     return done
 
 
@@ -510,13 +519,16 @@ def _fts_query(words, any_word=False):
     return (" OR " if any_word else " ").join(toks)
 
 
+def _tags(tags):
+    return {t.strip().lower() for t in (tags or "").split(",") if t.strip()}
+
+
 def _noise_sources(con):
     return {r[0] for r in con.execute("SELECT source FROM sess WHERE noise = 1")}
 
 
 def search(words, n=8, kind=None):
     con = db()
-    noise = _noise_sources(con)
     now = time.time()
     rows = []
     for any_word in (False, True):
@@ -524,19 +536,23 @@ def search(words, n=8, kind=None):
         if not q:
             return []
         sql = ("SELECT item.id, item.kind, item.title, item.created, item.expires, "
-               "snippet(fts, 1, '[', ']', ' … ', 24), bm25(fts, 4.0, 1.0, 2.0) AS score, item.source "
+               "snippet(fts, 1, '[', ']', ' … ', 24), bm25(fts, 4.0, 1.0, 2.0) AS score "
                "FROM fts JOIN item ON item.id = fts.rowid WHERE fts MATCH ? "
-               + ("AND item.kind = ? " if kind else "") + "ORDER BY score LIMIT ?")
-        args = [q] + ([kind] if kind else []) + [n * 3]
+               # dropped here, not after the LIMIT, so hidden rows can't use up the places
+               "AND item.source NOT IN (SELECT source FROM sess WHERE noise = 1) "
+               "AND NOT (item.kind = 'note' AND coalesce(item.expires, ?) < ?) "
+               + ("AND item.kind = ? " if kind else "")
+               # a note with every word always makes the cut; one with just some has to earn it
+               + "ORDER BY " + ("" if any_word else "item.kind != 'note', ") + "score LIMIT ?")
+        args = [q, now, now] + ([kind] if kind else []) + [n * 3]
         try:
-            rows = [r[:7] for r in con.execute(sql, args).fetchall() if r[7] not in noise]
+            rows = con.execute(sql, args).fetchall()
         except sqlite3.OperationalError as e:
             print("search error:", e, file=sys.stderr)
             return []
         if len(rows) >= min(3, n):
             break
-    # notes first (unexpired), then everything else by score
-    rows = [r for r in rows if not (r[1] == "note" and r[4] and r[4] < now)]
+    # notes first, then everything else by score
     rows.sort(key=lambda r: (r[1] != "note", r[6]))
     return rows[:n]
 
@@ -562,23 +578,23 @@ def notes(tag=None, include_expired=False):
     rows = con.execute("SELECT item.id, item.title, item.tags, item.created, item.expires, fts.body FROM item "
                        "JOIN fts ON fts.rowid=item.id WHERE kind='note' ORDER BY created DESC").fetchall()
     return [r for r in rows if (include_expired or not r[4] or r[4] >= now)
-            and (not tag or tag in (r[2] or "").split(","))]
+            and (not tag or tag.strip().lower() in _tags(r[2]))]
 
 
 def same_tag_notes(i, tags, limit=4):
     """Other live notes sharing a tag with note i, most specific overlap first, so a new note that
     supersedes an old one (plans changed, date moved) gets the stale one noticed and forgotten."""
-    mine = {t.strip().lower() for t in (tags or "").split(",") if t.strip()}
+    mine = _tags(tags)
     if not mine:
         return []
     rows = [r for r in notes() if r[0] != i]
     freq = {}
     for r in rows:
-        for t in {t.strip().lower() for t in (r[2] or "").split(",") if t.strip()}:
+        for t in _tags(r[2]):
             freq[t] = freq.get(t, 0) + 1
     scored = []
     for r in rows:
-        shared = mine & {t.strip().lower() for t in (r[2] or "").split(",") if t.strip()}
+        shared = mine & _tags(r[2])
         if shared:
             scored.append((-sum(1 / freq[t] for t in shared), -r[3], r))
     scored.sort(key=lambda x: x[:2])
@@ -744,12 +760,12 @@ def related(i, n=8):
     for w in words:
         counts[w] = counts.get(w, 0) + 1
     total = con.execute("SELECT count(*) FROM item").fetchone()[0] or 1
-    con.execute("CREATE VIRTUAL TABLE IF NOT EXISTS fts_vocab USING fts5vocab(fts, 'row')")
     scored = []
     for w, c in counts.items():
-        df = con.execute("SELECT doc FROM fts_vocab WHERE term=?", (w,)).fetchone()
-        if df and 1 < df[0] < total * 0.05:  # in other items, but not everywhere
-            scored.append((c / (df[0] ** 0.5), w))
+        # a MATCH, not fts5vocab: the index holds porter stems
+        df = con.execute("SELECT count(*) FROM fts WHERE fts MATCH ?", (f'"{w}"',)).fetchone()[0]
+        if 1 < df < total * 0.05:  # in other items, but not everywhere
+            scored.append((c / (df ** 0.5), w))
     terms = [w for _, w in sorted(scored, reverse=True)[:12]]
     if not terms:
         return []
