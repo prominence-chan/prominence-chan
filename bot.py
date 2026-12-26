@@ -1734,13 +1734,16 @@ class Index:
             print(f"save failed for index: {e}", flush=True)
 
     def add(self, channel_id, batch):
+        out = opted_out_ids()  # /optout: their server messages aren't read, so not kept either
         with self.lock:
             msgs = self.data["messages"]
             for m in batch:
-                if not m["author"].get("bot") and m.get("content") and not hidden(m):
+                if not m["author"].get("bot") and m.get("content") and not hidden(m) and m["author"]["id"] not in out:
                     msgs[m["id"]] = [m["id"], channel_id, m["author"]["id"], m["content"]]
 
     def by_author(self, user_id):
+        if user_id in opted_out_ids():  # what was indexed before they opted out
+            return []
         with self.lock:
             return [m for m in self.data["messages"].values() if m[2] == user_id]
 
@@ -1749,9 +1752,18 @@ class Index:
             chans = self.data["channels"].values()
             return (sum(c.get("done", False) for c in chans), len(chans), len(self.data["messages"]))
 
+    def forget(self, channel_ids):
+        """Drop channels that have gone private since they were indexed, messages and all."""
+        with self.lock:
+            for cid in channel_ids:
+                self.data["channels"].pop(cid, None)  # public again later: crawled from scratch
+            msgs = self.data["messages"]
+            for mid in [k for k, m in msgs.items() if m[1] in channel_ids]:
+                del msgs[mid]
+
     def public_channels(self):
         chans = call("GET", f"https://discord.com/api/v10/guilds/{GUILD}/channels") or []
-        public = []
+        public, private = [], set()
         for c in chans:
             if c["type"] not in (0, 5):  # text and announcement channels
                 continue
@@ -1759,6 +1771,10 @@ class Index:
                                        for o in c.get("permission_overwrites", []))
             if not hidden_from_everyone:
                 public.append(c["id"])
+            else:
+                private.add(c["id"])
+        if private:
+            self.forget(private)
         return public
 
     def crawl(self):
@@ -1769,7 +1785,8 @@ class Index:
                     state = self.data["channels"].setdefault(cid, {"oldest": None, "newest": None, "done": False})
                 base = f"https://discord.com/api/v10/channels/{cid}/messages?limit=100"
                 # newest first: catch up on anything posted since the last pass
-                after = state["newest"]
+                # (a channel that was empty when first scanned has no newest: read it from the start)
+                after = state["newest"] or ("0" if state["done"] and not state.get("fails") else None)
                 while after:
                     batch = call("GET", f"{base}&after={after}") or []
                     if not batch:
@@ -1787,6 +1804,7 @@ class Index:
                         state["fails"] = state.get("fails", 0) + 1
                         state["done"] = state["fails"] >= 3
                         break
+                    state["fails"] = 0  # only failures in a row count, not blips spread over a long backfill
                     if not batch:
                         state["done"] = True
                         break

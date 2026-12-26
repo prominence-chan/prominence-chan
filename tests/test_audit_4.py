@@ -25,6 +25,75 @@ def msg(i, author="u1", text="hey"):
     return {"id": str(i), "author": {"id": author}, "content": text}
 
 
+class TestIndex(unittest.TestCase):
+    def make(self, history, passes=1, fail=(), channels=None, opted_out=()):
+        """An Index over `history` {channel: [messages]}, crawled `passes` times."""
+        self.calls, self.passes = 0, passes
+        self.history = history
+
+        def call(method, url):
+            if url.endswith("/channels"):
+                return channels() if channels else [{"id": c, "type": 0} for c in self.history]
+            self.calls += 1
+            if self.calls in fail:
+                return None
+            cid = url.split("/channels/")[1].split("/")[0]
+            ms = sorted(self.history[cid], key=lambda m: -int(m["id"]))
+            if "&after=" in url:
+                return [m for m in ms if int(m["id"]) > int(url.split("&after=")[1])][-2:]
+            if "&before=" in url:
+                ms = [m for m in ms if int(m["id"]) < int(url.split("&before=")[1])]
+            return ms[:2]
+
+        def sleep(s):
+            if s >= 5:
+                self.passes -= 1
+                self.on_pass()
+                if self.passes <= 0:
+                    raise Stop
+
+        ns = load({"Index", "VIEW_CHANNEL"}, threading=threading, json=json, os=os, call=call, GUILD="g",
+                  INDEX_FILE=os.path.join(tempfile.mkdtemp(prefix="idx_"), "i.json"), hidden=lambda m: False,
+                  opted_out_ids=lambda: set(opted_out), time=types.SimpleNamespace(sleep=sleep))
+        return ns["Index"]()
+
+    def on_pass(self):
+        pass
+
+    def crawl(self, index):
+        with self.assertRaises(Stop):
+            index.crawl()
+        return set(index.data["messages"])
+
+    def test_channel_empty_at_first_is_picked_up_later(self):
+        index = self.make({"c": []}, passes=2)
+        self.on_pass = lambda: self.history["c"].extend(msg(i) for i in (1, 2, 3, 4, 5))
+        self.assertEqual(self.crawl(index), {"1", "2", "3", "4", "5"})
+
+    def test_scattered_blips_dont_end_the_backfill(self):
+        index = self.make({"c": [msg(i) for i in range(1, 13)]}, passes=6, fail={2, 5, 8})
+        self.assertEqual(len(self.crawl(index)), 12)
+
+    def test_channel_gone_private_is_dropped(self):
+        shut = {"id": "a", "type": 0, "permission_overwrites": [{"id": "g", "deny": str(1 << 10)}]}
+        lists = [[{"id": "a", "type": 0}, {"id": "b", "type": 0}], [shut, {"id": "b", "type": 0}]]
+        index = self.make({"a": [msg(1)], "b": [msg(2)]}, passes=2, channels=lambda: lists.pop(0))
+        self.assertEqual(self.crawl(index), {"2"})
+
+    def test_failed_channel_list_drops_nothing(self):
+        lists = [[{"id": "a", "type": 0}], None]
+        index = self.make({"a": [msg(1)]}, passes=2, channels=lambda: lists.pop(0))
+        self.assertEqual(self.crawl(index), {"1"})
+
+    def test_opted_out_is_not_indexed_or_sampled(self):
+        index = self.make({}, opted_out={"u2"})
+        index.data["messages"]["1"] = ["1", "c", "u2", "from before they opted out"]
+        index.add("c", [msg(2, "u2"), msg(3)])
+        self.assertNotIn("2", index.data["messages"])
+        self.assertIn("3", index.data["messages"])
+        self.assertEqual(index.by_author("u2"), [])
+
+
 class TestGateway(unittest.TestCase):
     def run_gateway(self, events, presence_file=None):
         """stay_online over a scripted connection whose clock moves 0.05s a frame. Returns what it sent."""
