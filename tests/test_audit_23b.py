@@ -44,3 +44,20 @@ class TestRepliedToImages(unittest.TestCase):
     def test_others_and_own_still_work(self):
         self.assertEqual(self.images(reply("6")), 1)
         self.assertEqual(self.images(reply("5"), out=["5"], ignored=["5"]), 1)  # a DM: /optout is about the server
+
+
+class TestRepliedToQuote(unittest.TestCase):
+    def log(self, m, **kw):
+        ns = bot_funcs("fmt", "may_quote", "hidden", "opted_out", work_memos=dict, WORK_MEMOS_SHOWN=4, BOT_ID="1",
+                       name=lambda m: m["author"]["username"], readable=lambda m: m["content"],
+                       embeds_text=lambda m: "", aliases=lambda a: [], is_image=lambda a: True,
+                       is_video=lambda a: False, **gates(**kw))
+        return ns["fmt"]([m])
+
+    def test_unreadable_messages_are_not_quoted(self):
+        for m, kw in ((reply("6", "private words"), {"out": ["6"]}), (reply("6", "private words"), {"ignored": ["6"]}),
+                      (reply("6", "? private words"), {})):
+            self.assertEqual(self.log(m, **kw), "u5 (replying to u6): look")
+
+    def test_others_are(self):
+        self.assertEqual(self.log(reply("6", "hey all")), "u5 (replying to u6: 'hey all'): look")

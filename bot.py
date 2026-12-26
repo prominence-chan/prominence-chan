@@ -581,7 +581,9 @@ def fmt(history):
     with_memo = set(sorted(with_memo, key=int)[-WORK_MEMOS_SHOWN:])
     for m in history:
         ref = m.get("referenced_message")
-        if ref:
+        if ref and not may_quote(ref, m):
+            to = f" (replying to {name(ref)})"
+        elif ref:
             to = f" (replying to {name(ref)}: {(ref.get('content') or '[attachment/empty]')[:80]!r})"
         elif m.get("message_reference") and m.get("type") == 19:
             to = " (replying to a deleted message)"
