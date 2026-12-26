@@ -6,7 +6,7 @@ connection only to show as online. Boots at random as a dry texter or an anime g
 if __name__ != "__main__":  # importing this would boot a second live bot that talks in the main channel
     raise ImportError("bot.py is the running bot, not a library: copy the function you need out via ast instead of importing it")
 import base64, collections, getpass, io, json, math, mimetypes, os, queue, random, re, shutil, signal, socket, subprocess, sys, tempfile, threading, time, uuid, zipfile
-import email.utils, urllib.error, urllib.parse, urllib.request
+import email.utils, http.client, urllib.error, urllib.parse, urllib.request
 
 import config  # settings: config.json / env vars (see config.example.json)
 import attribution  # the MIT + github.com/prominence-chan line at the end of the bio
@@ -105,7 +105,8 @@ flirtatious or suggestive. Answer what was actually said.""",
 }
 NAMES = config.NAMES  # server nickname per mode
 # words the chat calls the bot by ("prominence" for "prominence-chan"), for spotting when it's addressed
-NAME_WORDS = tuple(dict.fromkeys(re.split(r"[-_ ]", n.lower())[0] for n in NAMES.values()))
+# (never "", as a name like "_fable_" would split to: every message contains that)
+NAME_WORDS = tuple(dict.fromkeys(w for n in NAMES.values() for w in re.findall(r"[^-_ ]+", n.lower())[:1]))
 MODE = "dry texter"  # anime girl is /toggle only
 OWNER_MODE = "dry texter"  # the owner's DMs and the workflows that text them keep this persona, whatever /toggle says
 
@@ -214,7 +215,11 @@ def call(method, url, body=None, quiet=()):
             return json.loads(raw) if raw else {}  # e.g. /typing answers 204 with no body
     except urllib.error.HTTPError as e:
         if e.code == 429:
-            wait = float(json.load(e).get("retry_after", 2))
+            try:
+                wait = float(json.load(e).get("retry_after", 2))
+            except ValueError:  # Cloudflare's own 429 is an HTML page; its wait is only in the header
+                after = e.headers.get("Retry-After") or ""
+                wait = float(after) if after.isdigit() else 2.0
             print(f"rate limited on {method} {url.split('/api/v10')[-1][:60]}: retry in {wait:.0f}s", flush=True)
             if wait > 30:  # don't freeze the whole bot on one slow route
                 return None
@@ -223,8 +228,8 @@ def call(method, url, body=None, quiet=()):
         if e.code not in quiet:  # e.g. 404 when asking whether a thread exists is an answer, not an error
             print("HTTP", e.code, e.read()[:200], flush=True)
         return None
-    except (urllib.error.URLError, TimeoutError, OSError) as e:
-        # network blip (wifi drop, DNS failure): wait it out instead of crashing
+    except (urllib.error.URLError, TimeoutError, OSError, http.client.HTTPException) as e:
+        # network blip (wifi drop, DNS failure, reply cut off midway): wait it out instead of crashing
         print("network error:", e, flush=True)
         time.sleep(5)
         return None
@@ -294,12 +299,17 @@ OPTOUT_FILE = config.data("optout.json")
 def save_json(path, obj):
     """Write obj to path atomically. A full disk (or any OSError) is logged at most every 10 min per file and
     returns False instead of raising, so a full disk can't kill the gateway or a guest reply."""
+    tmp = f"{path}.{threading.get_ident()}.tmp"  # per thread: two saving one file would rename each other's away
     try:
-        with open(path + ".tmp", "w") as f:
+        with open(tmp, "w") as f:
             json.dump(obj, f)
-        os.replace(path + ".tmp", path)
+        os.replace(tmp, path)
         return True
     except OSError as e:
+        try:
+            os.remove(tmp)  # don't keep half a file on a full disk
+        except OSError:
+            pass
         if time.time() - save_failed.get(path, 0) > 600:
             save_failed[path] = time.time()
             print(f"save failed for {os.path.basename(path)}: {e}", flush=True)
@@ -339,6 +349,8 @@ def ping_roles():
             me = call("GET", f"https://discord.com/api/v10/guilds/{GUILD}/members/{BOT_ID}") or {}  # GET .../@me is 400 for bots
             if isinstance(me.get("roles"), list):
                 _my_roles["ids"] = set(me["roles"])
+            else:
+                _my_roles["at"] -= 540  # failed: try again in a minute, not ten
         except Exception:
             pass
     return PING_ROLES | _my_roles["ids"]
@@ -369,24 +381,30 @@ def nicknames(guild=None):
     guild = guild or current_guild()
     if not guild:
         return {}
-    cache = _nicks.setdefault(guild, {"at": 0, "names": {}})
+    cache = _nicks.setdefault(guild, {"at": -math.inf, "names": {}})  # not 0: monotonic starts at boot
     if time.monotonic() - cache["at"] > 600:
         cache["at"] = time.monotonic()
         members = call("GET", f"https://discord.com/api/v10/guilds/{guild}/members?limit=1000")
         if members:
             cache["names"] = {x["user"]["id"]: x["nick"] for x in members if x.get("nick")}
+        else:
+            cache["at"] -= 540  # failed: try again in a minute, not ten
     return cache["names"]
 
 
 _channel_names = {}
+_channel_retry = {}  # channel -> monotonic time to ask again, after its name couldn't be fetched
 
 
 def channel_name(channel):
     """A channel's name (cached), e.g. "general"."""
-    if channel not in _channel_names:
+    if channel not in _channel_names and time.monotonic() >= _channel_retry.get(channel, 0):
         got = call("GET", f"https://discord.com/api/v10/channels/{channel}") or {}
-        _channel_names[channel] = got.get("name") or channel
-    return _channel_names[channel]
+        if got.get("name"):
+            _channel_names[channel] = got["name"]
+        else:  # maybe just a network blip: don't keep the id as its name forever
+            _channel_retry[channel] = time.monotonic() + 60
+    return _channel_names.get(channel, channel)
 
 
 def shown_name(u):
@@ -438,8 +456,10 @@ def forwarded(m):
     for s in m.get("message_snapshots") or []:
         f = s.get("message") or {}
         files = " ".join(f"[attachment: {a['url']}]" for a in f.get("attachments", []))
-        if f.get("content") or files:
-            out.append(f"[forwarded message: {(f.get('content') or '')!r}{' ' + files if files else ''}]")
+        text = "\n".join(x for x in (f.get("content") or "", component_text(f)) if x)
+        extra = " ".join(x for x in (files, embeds_text(f)) if x)  # bots often post only an embed
+        if text or extra:
+            out.append(f"[forwarded message: {text!r}{' ' + extra if extra else ''}]")
     return "\n".join(out)
 
 
