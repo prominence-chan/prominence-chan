@@ -4787,7 +4787,11 @@ def steer_running(m, channel):
 
 def bang(m):
     """Whether a message starts with "!" (after a leading ping of the bot, if any)."""
-    return re.sub(rf"^\s*<@!?{BOT_ID}>\s*", "", m.get("content") or "").startswith("!")
+    text = m.get("content") or ""
+    lead = re.match(r"\s*<@(?:!?(\d+)|&(\d+))>\s*", text)
+    if lead and (lead[1] == BOT_ID or lead[2] in ping_roles()):  # its roles count as the bot, as in pinged()
+        text = text[lead.end():]
+    return text.startswith("!")
 
 
 def owner_task(m, history):
@@ -4906,7 +4910,7 @@ def thread_steer(m):
     key = m["channel_id"]
     full = call("GET", f"https://discord.com/api/v10/channels/{key}/messages/{m['id']}") or m
     text = readable(full).strip()
-    if not (text or full.get("attachments")) or text.startswith("?") or hidden(full):
+    if not (text or full.get("attachments")) or text.startswith("?") or hidden(full) or opted_out(full):
         return False
     # a message in the thread that pings someone else and not us is for them ("@someone making sure you saw" in
     # a shared thread shouldn't wake a follow-up run)
@@ -4918,6 +4922,13 @@ def thread_steer(m):
     with thread_lock:
         task = thread_tasks.get(key)
         if not task:
+            return False
+        # the parent channel's rules hold in its threads too: no work for the troll-muted or people without its
+        # role (REST copies carry no roles, so a steer let in once isn't checked again)
+        code, author = GUEST_CODE.get(task["channel"]), full["author"]["id"]
+        if code and author != ADMIN_ID and (troll_muted(author) or (
+                code.get("roles") and not m.get("_admitted")
+                and not code["roles"] & set((m.get("member") or {}).get("roles") or []))):
             return False
         if not task["running"]:
             if task["kind"] == "owner" and full["author"]["id"] != ADMIN_ID:
@@ -4979,7 +4990,7 @@ def finish_thread_task(key):
         if item.get("message"):  # said in the parent channel: its gate decides again, now that the run is over
             elsewhere_queue.put(item["message"])
     for item in reversed(left):
-        if not item.get("message") and thread_steer({"channel_id": key, "id": item["id"]}):
+        if not item.get("message") and thread_steer({"channel_id": key, "id": item["id"], "_admitted": True}):
             break
 
 

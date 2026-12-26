@@ -82,13 +82,14 @@ class TestTaskThreads(unittest.TestCase):
                       config=types.SimpleNamespace(data=lambda n: os.path.join(self.d, n)),
                       here=types.SimpleNamespace(guild="9"), GUILD="9", ADMIN_ID="1",
                       readable=lambda m: m.get("content") or "", name=lambda m: "x", hidden=lambda m: False,
-                      pinged=lambda m: False, react=lambda *a: None, channel_history=lambda c: [],
+                      pinged=lambda m: False, opted_out=lambda m: m["author"]["id"] == "out",
+                      troll_muted=lambda i: i == "troll", GUEST_CODE={"50": {"roles": {"r1"}}}, react=lambda *a: None, channel_history=lambda c: [],
                       elsewhere_queue=self.elsewhere, print=lambda *a, **k: None)
 
     def test_chained_followup_stays_running(self):
         """A steer the follow-up missed starts another one; the first ending must not mark that one as done."""
         b = self.b
-        late = msg(102, "also this", channel_id="100")
+        late = msg(102, "also this", channel_id="100", member={"roles": ["r1"]})
         self.server[("100", "102")] = late
 
         def turn(m, history, channel, key, resume):
@@ -98,7 +99,7 @@ class TestTaskThreads(unittest.TestCase):
             b["finish_thread_task"](key)
         b["guest_turn"] = turn
         b["thread_tasks"]["100"] = {"sid": "s", "channel": "50", "kind": "guest", "guild": "9", "running": False}
-        self.assertTrue(b["thread_steer"](msg(101, "go on", channel_id="100")))
+        self.assertTrue(b["thread_steer"](msg(101, "go on", channel_id="100", member={"roles": ["r1"]})))
         first = FakeThread.started.pop()
         first.target(*first.args)
         self.assertEqual(len(FakeThread.started), 1)
@@ -111,7 +112,7 @@ class TestTaskThreads(unittest.TestCase):
         b = self.b
         b["guest_turn"] = lambda *a: None  # e.g. turned down as busy
         b["thread_tasks"]["100"] = {"sid": "s", "channel": "50", "kind": "guest", "guild": "9", "running": False}
-        b["thread_steer"](msg(101, "go on", channel_id="100"))
+        b["thread_steer"](msg(101, "go on", channel_id="100", member={"roles": ["r1"]}))
         t = FakeThread.started.pop()
         t.target(*t.args)
         self.assertFalse(b["thread_tasks"]["100"]["running"])
@@ -125,6 +126,35 @@ class TestTaskThreads(unittest.TestCase):
         self.assertTrue(b["steer_running"](late, "50"))
         b["finish_thread_task"]("100")
         self.assertEqual(self.elsewhere.get_nowait(), late)
+
+
+    def test_thread_keeps_the_channels_rules(self):
+        """People who opted out, are muted for trolling, or lack the channel's role can't work the bot from a thread."""
+        b = self.b
+        for running in (True, False):
+            b["thread_tasks"]["100"] = {"sid": "s", "channel": "50", "kind": "guest", "guild": "9", "running": running}
+            for who, roles in (("out", ["r1"]), ("troll", ["r1"]), ("8", [])):
+                m = msg(110, "do more", channel_id="100", member={"roles": roles}, author={"id": who})
+                self.assertFalse(b["thread_steer"](m), (who, running))
+            self.assertTrue(b["thread_steer"](msg(111, "x", channel_id="100", author={"id": "1"})))
+
+    def test_missed_thread_steer_needs_no_second_role_check(self):
+        """Discord's REST copy of a message has no member roles; it was already let in when it was sent."""
+        b = self.b
+        b["start_thread_task"]("100", "s", "50", "guest")
+        late = msg(112, "and this", channel_id="100")
+        self.server[("100", "112")] = late
+        self.assertTrue(b["thread_steer"](dict(late, member={"roles": ["r1"]})))
+        b["finish_thread_task"]("100")
+        self.assertEqual(len(FakeThread.started), 1)
+
+
+class TestBang(unittest.TestCase):
+    def test_bang_after_any_ping_of_the_bot(self):
+        b = load({"bang"}, re=re, BOT_ID="5", ping_roles=lambda: {"6"})["bang"]
+        for text, want in (("!go", True), ("<@5> !go", True), ("<@!5> !go", True), ("<@&6> !go", True),
+                           ("<@&8> !go", False), ("<@8> !go", False), ("<@&6> go", False)):
+            self.assertEqual(b(msg(1, text)), want, text)
 
 
 if __name__ == "__main__":
