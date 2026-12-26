@@ -1531,29 +1531,40 @@ def stay_online():
                     "properties": {"os": "macos", "browser": "fable", "device": "fable"},
                 }}))
                 seq, next_beat = None, time.monotonic() + interval * random.random()
+                unreported, owner_on = None, False  # servers still to send who's online; the owner was among them
                 heard = False  # logs once per connection that message events are coming through
                 last_presence = time.monotonic()  # Discord allows 5 presence updates per 20s
                 while True:
                     if presence() != shown and time.monotonic() - last_presence >= 4:
                         shown, last_presence = presence(), time.monotonic()  # status/activity changed
                         ws.send(json.dumps({"op": 3, "d": shown}))
+                    if time.monotonic() >= next_beat:  # not only when it's quiet: busy traffic never times out
+                        ws.send(json.dumps({"op": 1, "d": seq}))
+                        next_beat = time.monotonic() + interval
                     try:
                         event = json.loads(ws.recv(timeout=max(0.1, min(1, next_beat - time.monotonic()))))
                         gateway_heard[0] = time.monotonic()
                     except TimeoutError:
-                        if time.monotonic() >= next_beat:
-                            ws.send(json.dumps({"op": 1, "d": seq}))
-                            next_beat = time.monotonic() + interval
                         continue
                     seq = event.get("s") or seq
+                    if event["op"] == 0 and event.get("t") == "READY" and not presence_refused[0]:
+                        unreported = {g["id"] for g in event["d"].get("guilds", [])}
                     if event["op"] == 0 and event.get("t") == "PRESENCE_UPDATE" and event["d"].get("user", {}).get("id") == ADMIN_ID:
+                        owner_on = True
                         owner_presence_seen(event["d"])
                     elif event["op"] == 0 and event.get("t") == "GUILD_CREATE":
                         if "catch_up_summons" in globals():
                             threading.Thread(target=catch_up_summons, daemon=True).start()
                         for pr in event["d"].get("presences", []):
                             if pr.get("user", {}).get("id") == ADMIN_ID:
+                                owner_on = True
                                 owner_presence_seen(pr)
+                        if unreported:
+                            unreported.discard(event["d"].get("id"))
+                            # only people online are listed: in none of them means the owner went offline while
+                            # this was disconnected, and no PRESENCE_UPDATE will ever say so
+                            if not unreported and not owner_on and owner_presence_text():
+                                owner_presence_seen({"status": "offline"})
                     if event["op"] == 0 and event.get("t") == "MESSAGE_CREATE" and "remember_text" in globals():
                         remember_text(event["d"])  # so an edit to it can show what it said before
                     if event["op"] == 1:  # server asked for a heartbeat now
