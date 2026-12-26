@@ -119,7 +119,8 @@ def scan_talk(channel, dm, floor):
             ra = ref.get("author") or {}
             if ref and ra.get("id") != BOT_ID and not ra.get("bot"):
                 hits[ref["id"]] = ra
-            elif not ref and last_human:  # passive reply: credit whoever spoke right before
+            elif not ref and last_human and not m.get("message_reference"):
+                # passive reply: credit whoever spoke right before (a reply to a deleted message isn't one)
                 hits[last_human["id"]] = last_human["author"]
             continue
         if a.get("bot"):

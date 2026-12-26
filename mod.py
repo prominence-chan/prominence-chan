@@ -50,7 +50,13 @@ def find(g, query):
     if query.isdigit():
         return api("GET", f"/guilds/{g}/members/{query}")
     q = query.lower().lstrip("@")
-    members = api("GET", f"/guilds/{g}/members?limit=1000")
+    members, after = [], "0"
+    while True:  # 1000 a page: stopping at the first could miss them, or settle on someone else's partial match
+        page = api("GET", f"/guilds/{g}/members?limit=1000&after={after}")
+        members += page
+        if len(page) < 1000:
+            break
+        after = max((m["user"]["id"] for m in page), key=int)
     hits = [m for m in members if q in {(m.get("nick") or "").lower(), (m["user"].get("global_name") or "").lower(),
                                         m["user"]["username"].lower()}]
     hits = hits or [m for m in members if q in " ".join([(m.get("nick") or ""), m["user"].get("global_name") or "",
@@ -123,10 +129,11 @@ def main(argv):
         if cmd == "timeout":
             minutes = float(args[1])
             until = datetime.now(timezone.utc) + timedelta(minutes=min(minutes, 28 * 24 * 60))
+            day = f"{until.astimezone():%b %-d} " if minutes >= 24 * 60 else ""  # a bare time would read as today
             api("PATCH", f"/guilds/{g}/members/{m['user']['id']}",
                 {"communication_disabled_until": until.isoformat()}, " ".join(args[2:]) or "timeout")
-            print(f"timed out {label(m)} until {until.astimezone():%H:%M}")
-            show(f"/timeout @{short(m)} {minutes:g}m", f"timed out until {until.astimezone():%-I:%M %p}")
+            print(f"timed out {label(m)} until {day}{until.astimezone():%H:%M}")
+            show(f"/timeout @{short(m)} {minutes:g}m", f"timed out until {day}{until.astimezone():%-I:%M %p}")
         elif cmd == "untimeout":
             api("PATCH", f"/guilds/{g}/members/{m['user']['id']}", {"communication_disabled_until": None})
             print(f"lifted the timeout on {label(m)}")

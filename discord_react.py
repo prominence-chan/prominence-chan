@@ -28,7 +28,8 @@ def main(args):
             a = m["author"]
             return {(a.get("global_name") or "").lower(), a["username"].lower(),
                     ((m.get("member") or {}).get("nick") or "").lower()}
-        hit = next((m for m in msgs if any(who in n for n in names(m) if n)), None)
+        hit = next((m for m in msgs if who in names(m)), None) or \
+            next((m for m in msgs if any(who in n for n in names(m) if n)), None)  # exact name first, then part of one
         if not hit:
             sys.exit(f"no recent message from {who}")
         mid, msg = hit["id"], hit

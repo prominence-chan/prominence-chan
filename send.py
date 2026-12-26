@@ -74,8 +74,10 @@ def main(args):
     if dm:
         channel = call("POST", "/users/@me/channels", {"recipient_id": dm})["id"]
     parts = [p.strip() for p in text.split("\n\n") if p.strip()]
+    # one message holds 2000 characters: a longer part goes on in the next message
+    parts = [p[k:k + 2000] for p in parts for k in range(0, len(p), 2000) if p[k:k + 2000].strip()]
     for i, part in enumerate(parts):
-        body = {"content": part[:2000], "allowed_mentions": {"parse": ["users"], "replied_user": False}}
+        body = {"content": part, "allowed_mentions": {"parse": ["users"], "replied_user": False}}
         if reply and i == 0:
             body["message_reference"] = {"message_id": reply, "fail_if_not_exists": False}
         sent = call("POST", f"/channels/{channel}/messages", body)

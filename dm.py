@@ -13,7 +13,7 @@ Your final message is still posted at the end as usual, so don't repeat what you
 In a desktop overlay turn with Discord off (PROMINENCE_OVERLAY_LOCAL=1, set by the bot) say/ask/file go to the
 overlay's local store (overlay_local.py) instead of the DM, and react does nothing.
 """
-import fcntl, json, math, os, subprocess, sys, tempfile, time, urllib.request, uuid
+import fcntl, json, math, os, re, subprocess, sys, tempfile, time, urllib.request, uuid
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
@@ -69,7 +69,7 @@ def send_file(path, text=""):
     """Upload `path` as an attachment (multipart), with optional message text."""
     ch = channel()
     boundary = uuid.uuid4().hex
-    name = os.path.basename(path)
+    name = re.sub(r'["\r\n]', "_", os.path.basename(path))  # these would break the multipart header
     payload = json.dumps({"content": text[:1900], "attachments": [{"id": 0, "filename": name}]})
     body = (f"--{boundary}\r\nContent-Disposition: form-data; name=\"payload_json\"\r\n"
             f"Content-Type: application/json\r\n\r\n{payload}\r\n"
@@ -80,6 +80,9 @@ def send_file(path, text=""):
         "User-Agent": "DiscordBot (https://claude.com, 1.0)"})
     with urllib.request.urlopen(req, timeout=60) as r:
         out = json.load(r)
+    for k in range(1900, len(text), 1900):  # text that didn't fit next to the file follows it
+        if text[k:k + 1900].strip():
+            api("POST", f"/channels/{ch}/messages", {"content": text[k:k + 1900]})
     workflows.log_sent(SOURCE, (text + " " if text else "") + f"[file: {name}]")
     return out
 
@@ -91,10 +94,11 @@ def duration(path):
 
 
 def encode(path, out, start, length, video_kbps):
-    """Two-pass H.264 of [start, start+length) at `video_kbps`, at most 720p, so the size lands on target."""
+    """Two-pass H.264 of [start, start+length) at `video_kbps`, at most 720p, so the size lands on target.
+    (x264 refuses odd heights, hence the rounding.)"""
     log = os.path.join(os.path.dirname(out), "pass")
     common = ["ffmpeg", "-y", "-v", "error", "-ss", f"{start:.3f}", "-t", f"{length:.3f}", "-i", path,
-              "-vf", "scale=-2:'min(720,ih)'", "-c:v", "libx264", "-preset", "medium",
+              "-vf", "scale=-2:'trunc(min(720,ih)/2)*2'", "-c:v", "libx264", "-preset", "medium",
               "-b:v", f"{video_kbps}k", "-passlogfile", log]
     subprocess.run(common + ["-pass", "1", "-an", "-f", "mp4", os.devnull], check=True, timeout=1800)
     subprocess.run(common + ["-pass", "2", "-c:a", "aac", "-b:a", f"{AUDIO_KBPS}k",
@@ -154,7 +158,8 @@ def ask(question, wait_min):
         try:
             send(question)
             deadline = time.time() + wait_min * 60
-            while time.time() < deadline:
+            while True:
+                last = time.time() >= deadline  # one more look after time's up: it may have come during the sleep
                 try:
                     ans = json.load(open(ANSWER_FILE))
                     if ans.get("id") == qid:
@@ -162,8 +167,9 @@ def ask(question, wait_min):
                         return ans["text"]
                 except (OSError, ValueError):
                     pass
+                if last:
+                    return None
                 time.sleep(2)
-            return None
         finally:
             try:
                 if json.load(open(ASK_FILE)).get("id") == qid:
@@ -181,7 +187,7 @@ def react(emoji):
         print("skipped: this turn came from the overlay with Discord off, there's no message to react to")
         return 0
     import urllib.parse
-    m = __import__("re").fullmatch(r"<?a?:?(\w+):(\d+)>?|:(\w+):", emoji.strip())
+    m = re.fullmatch(r"<?(?:a?:)?(\w+):(\d+)>?|:(\w+):", emoji.strip())
     if m and m.group(3):
         if m.group(3) not in SERVER_EMOJI:
             print(f"unknown server emoji :{m.group(3)}:")
@@ -216,6 +222,7 @@ def main(argv):
             who, text = ("you" if m["author"].get("bot") else "owner"), m.get("content") or ""
             if who == "you" and text.startswith(OVERLAY_MARK):  # bot.py mirrors overlay questions into the DM
                 who, text = "owner (via the desktop overlay)", text.removeprefix(OVERLAY_MARK).strip()
+            text = (text + "".join(f" [file: {a['filename']}]" for a in m.get("attachments") or [])).strip()
             rows.append((int(m["id"]), who, text))
         for r in overlay_local.recent(n):  # overlay exchanges with Discord off never reached the DM
             extra = " [image]" * len(r.get("images") or []) + "".join(f" [file: {f['name']}]" for f in r.get("files") or [])
