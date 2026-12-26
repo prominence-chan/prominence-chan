@@ -6,7 +6,7 @@ connection only to show as online. Boots at random as a dry texter or an anime g
 if __name__ != "__main__":  # importing this would boot a second live bot that talks in the main channel
     raise ImportError("bot.py is the running bot, not a library: copy the function you need out via ast instead of importing it")
 import base64, collections, getpass, io, json, math, mimetypes, os, queue, random, re, shlex, shutil, signal, socket, subprocess, sys, tempfile, threading, time, uuid, zipfile
-import email.utils, http.client, urllib.error, urllib.parse, urllib.request
+import email.utils, http.client, urllib.error, urllib.parse, urllib.request, zlib
 
 import config  # settings: config.json / env vars (see config.example.json)
 import attribution  # the MIT + github.com/prominence-chan line at the end of the bio
@@ -614,6 +614,8 @@ VIDEO_FRAMES = (3, 2)  # a video is shown as one grid of evenly spaced frames, c
 
 
 def is_video(a):
+    if (a.get("filename") or "").lower().endswith(".ts"):
+        return False  # TypeScript: the type guessed from the extension says video/mp2t
     return (a.get("content_type") or "").startswith("video/") or \
         (a.get("filename") or "").lower().endswith(VIDEO_EXT)
 
@@ -731,9 +733,9 @@ def zip_text(raw):
         left = ZIP_MAX_TEXT
         skipped = []
         for i in sorted(infos, key=lambda i: i.file_size):
-            if not is_text_file({"filename": i.filename}) or i.file_size > TEXT_MAX_DOWNLOAD:
+            if not is_text_file({"filename": i.filename}):
                 continue
-            if i.file_size > left:
+            if i.file_size > min(left, TEXT_MAX_DOWNLOAD):
                 skipped.append(i.filename)
                 continue
             with z.open(i) as f:
@@ -757,7 +759,14 @@ def text_files(msgs, budget=60000):
                 os.remove(os.path.join(TEXT_DIR, f))
         except OSError:
             pass
-    wanted = [(m, k, a) for m in msgs for k, a in enumerate(m.get("attachments", []))
+    # a reply ("summarize this") brings in the files of the message it replies to, right before it
+    expanded, seen = [], set()
+    for m in msgs:
+        for x in (m.get("referenced_message"), m):
+            if x and x.get("id") and x["id"] not in seen:
+                seen.add(x["id"])
+                expanded.append(x)
+    wanted = [(m, k, a) for m in expanded for k, a in enumerate(m.get("attachments", []))
               if (is_text_file(a) and (a.get("size") or 0) <= TEXT_MAX_DOWNLOAD)
               or (is_zip(a) and (a.get("size") or 0) <= ZIP_MAX_DOWNLOAD)]
     parts, bodies = [], []
@@ -776,7 +785,8 @@ def text_files(msgs, budget=60000):
                     text = raw.decode("utf-8", "replace")
                 with open(path, "w") as f:
                     f.write(text)
-            except (OSError, ValueError, zipfile.BadZipFile, RuntimeError, NotImplementedError) as e:
+            except (OSError, ValueError, zipfile.BadZipFile, zlib.error, EOFError, RuntimeError,
+                    NotImplementedError) as e:
                 print("text file download failed:", repr(e)[:120], flush=True)
                 continue
         bodies.append((m, a, open(path).read()))
@@ -883,9 +893,12 @@ def only_reply(out):
     return found[-1].strip()
 
 
-AUTH_FAILURE = re.compile(r"\s*(Failed to authenticate\b|Invalid API key\b|OAuth (token|session) (has )?expired)", re.I)
+AUTH_FAILURE = re.compile(r"\s*(Failed to authenticate\b|Invalid API key\b|OAuth (token|session) (has )?expired|"
+                          r"(Not logged in|Login expired|OAuth token (has been )?revoked) ·)", re.I)
 # the CLI's usage-limit notices ("You've hit your weekly limit · resets 8pm") are outages too, never answers
-USAGE_LIMIT = re.compile(r"\s*(Claude AI usage limit reached|You've hit your (weekly|daily|session|usage|5-hour)? ?limit)", re.I)
+# (other limits, "your Opus limit", "your monthly spend limit", only with the notice's " · " so chat isn't caught)
+USAGE_LIMIT = re.compile(r"\s*(Claude AI usage limit reached|You've hit your (weekly|daily|session|usage|5-hour)? ?limit|"
+                         r"You've hit your [^\n·]{1,40} limit ·|You're out of extra usage\b)", re.I)
 auth_alerted = [0.0]  # when the owner was last told the claude login is dead
 
 
@@ -955,7 +968,8 @@ def _ask(prompt, images=()):
         if event.get("type") == "result":
             ask_cost.value = getattr(ask_cost, "value", 0.0) + float(event.get("total_cost_usd") or 0)
             result = (event.get("result") or "").strip()
-            return "" if api_failed(result) else result
+            # is_error: the text is the CLI's own error notice, whatever its wording
+            return "" if api_failed(result) or event.get("is_error") else result
     return "" if api_failed(out) or out.lstrip().startswith("{") else out.strip()
 
 
