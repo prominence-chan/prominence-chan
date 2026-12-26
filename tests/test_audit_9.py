@@ -114,6 +114,21 @@ class TestMemories(Store):
         self.assertEqual(len(prompts), 1)
         self.assertIn("fact 4", prompts[0])
 
+    def test_long_conversation_is_read_in_full(self):
+        now = time.time()
+        ns = bot_funcs()
+        msgs = [{"id": ns["time_snowflake"](now - 9000 + i), "author": {"id": OWNER},
+                 "content": f"fact{i:02d} " + "word " * 70} for i in range(60)]
+        ns["call"] = lambda m, url: [m for m in msgs if int(m["id"]) > int(re.search(r"after=(\d+)", url).group(1))]
+        ns["subprocess"] = SimpleNamespace(run=lambda *a, **k: SimpleNamespace(stdout="", returncode=0),
+                                           TimeoutExpired=subprocess.TimeoutExpired)
+        prompts = []
+        with mock.patch.object(pulse, "cheap", lambda p, **k: prompts.append(p) or ("[]", {})):
+            for _ in range(4):
+                ns["extract_memories"](now)
+        self.assertEqual([i for i in range(60) if f"fact{i:02d}" not in "".join(prompts)], [])
+        self.assertLess(max(map(len, prompts)), 12000 + len(pulse.MEMORY_PROMPT) + 100)
+
 
 class TestDiskAgent(Store):
     def test_paused_cleanup_does_not_count_as_running(self):
@@ -150,6 +165,16 @@ class TestRunGroup(Store):
         pulse.decline("rent", "stop")
         self.run_it(["a"], "exam moved to friday\nTOPIC: rent\nTOPIC: exam\nNOTE: x")
         self.assertEqual(wf.told(1)[-1]["topic"], "exam")
+
+    def test_odd_followup_types_do_not_lose_the_run(self):
+        """A crash here leaves the run unrecorded after its text went out, so it runs and texts again every 20s."""
+        check = time.strftime("%Y-%m-%d %H:%M", time.localtime(time.time() + 7200))
+        fu = json.dumps({"key": 7, "question": ["rent paid?"], "check_at": check})
+        self.run_it(["a"], f"rent is due\nFOLLOWUP: {fu}\nNOTE: told")
+        self.assertEqual(self.wf_get("a")["runs"], 1)
+
+    def wf_get(self, wid):
+        return wf.load()["workflows"][wid]
 
 
 if __name__ == "__main__":

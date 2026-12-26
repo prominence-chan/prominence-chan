@@ -4484,16 +4484,21 @@ def extract_memories(now=None):
         return
     if len(owner) < MEMORY_MIN_MSGS and now - st.get("time", 0) < MEMORY_MAX_WAIT:
         return
-    convo = []
+    convo, size, last = [], 0, None
     for m in msgs:
         line = " ".join((m.get("content") or "").split())[:400]
         if not line:
+            last = m["id"]
             continue
         if pulse.looks_secret(line):
             line = "[redacted]"
         who = "you" if m["author"]["id"] == BOT_ID else "owner"
-        convo.append(f"{time.strftime('%m-%d %H:%M', time.localtime(snowflake_time(m['id'])))} {who}: {line}")
-    convo_text = "\n".join(convo)[-12000:]
+        entry = f"{time.strftime('%m-%d %H:%M', time.localtime(snowflake_time(m['id'])))} {who}: {line}"
+        if size + len(entry) > 12000:  # the rest waits for the next pass instead of being skipped unread
+            break
+        convo.append(entry)
+        size, last = size + len(entry) + 1, m["id"]
+    convo_text = "\n".join(convo)
     try:
         notes = subprocess.run([sys.executable, os.path.join(HERE, "context.py"), "notes"], capture_output=True,
                                text=True, timeout=30).stdout
@@ -4517,7 +4522,7 @@ def extract_memories(now=None):
     pulse.log_usage("memory-extract", "memory", usage=usage, model=usage.get("model"), note=f"{len(saved)} notes")
     if text:  # an empty/failed answer retries next pass; anything answered moves the checkpoint
         with pulse.locked(pulse.MEMORY_STATE, {}) as s:
-            s.update(last_id=msgs[-1]["id"], time=now, saved=len(saved))
+            s.update(last_id=last, time=now, saved=len(saved))
     if saved:
         print(f"memory: saved {len(saved)} notes: {saved}", flush=True)
 
