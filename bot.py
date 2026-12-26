@@ -4880,8 +4880,9 @@ def linkify_mentions(text, channel):
         return text
     pattern = re.compile(r"(?<![<\w`])@(" + "|".join(re.escape(n) for n in sorted(names, key=len, reverse=True)) + r")(?![\w])", re.I)
     out = []
-    for chunk in re.split(r"(```.*?```|`[^`]*`)", text, flags=re.S):
-        out.append(chunk if chunk.startswith("`") else pattern.sub(lambda mt: f"<@{names[mt.group(1).lower()]}>", chunk))
+    # links stay as they are too: "https://site/@name" with a ping in the middle is a dead link
+    for i, chunk in enumerate(re.split(r"(```.*?```|`[^`]*`|https?://[^\s`]+)", text, flags=re.S)):
+        out.append(chunk if i % 2 else pattern.sub(lambda mt: f"<@{names[mt.group(1).lower()]}>", chunk))
     return "".join(out)
 
 
@@ -4954,7 +4955,10 @@ def server_turn(m, history, channel=None, key=None):
                "--output-format", "stream-json", "--verbose",
                "--session-id" if fresh else "--resume", sid, "--settings", STEER_SETTINGS]
         if side and not fresh:
-            cmd.append("--fork-session")
+            # the fork gets an id we know: steers from this task's thread go by session (steer_<id>.json), and
+            # under the main session's id the main run would pick them up instead
+            sid = str(uuid.uuid4())
+            cmd += ["--fork-session", "--session-id", sid]
         key = key or m["id"]  # a follow-up in a task's thread carries on that task (see thread_tasks)
         start_thread_task(key, sid, channel, "owner")
         proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
@@ -5142,7 +5146,9 @@ def partner_place(channel_id):
     if not channel_id or not PARTNER_GUILD:
         return False
     if channel_id not in _partner_places:
-        ch = call("GET", f"https://discord.com/api/v10/channels/{channel_id}") or {}
+        ch = call("GET", f"https://discord.com/api/v10/channels/{channel_id}")
+        if ch is None:  # a failed lookup is no answer: remembering it would drop the thread until a restart
+            return False
         _partner_places[channel_id] = ch.get("parent_id") == PARTNER_CHANNEL
         if _partner_places[channel_id]:
             GUEST_CODE[channel_id] = PARTNER_WORK
@@ -5191,12 +5197,14 @@ def post_partner(text, target, channel):
     nothing, REACT <emoji> = just a reaction, long answers as a short message plus a markdown attachment.
     Returns the posted ids."""
     t = (text or "").strip()
-    react_m = re.fullmatch(r"(?is)\W*react\s+(\S+)\W*", t)
+    # the protocol starts every message with the mention, so it can end up before a bare SKIP / REACT too
+    bare = re.sub(rf"^\s*<@!?{PARTNER_ID}>\s*", "", t)
+    react_m = re.fullmatch(r"(?is)\W*react\s+([^\s`*]+)\W*", bare)
     if react_m and target.get("id") and target.get("channel_id"):
         react(target["channel_id"], target["id"], react_m.group(1))
         print(f"partner: reacted {react_m.group(1)} in {channel}", flush=True)
         return []
-    if not t or re.fullmatch(r"(?is)\W*skip\W*", t) or t.upper().startswith("SKIP\n"):
+    if not bare or re.fullmatch(r"(?is)\W*skip\W*", bare) or bare.upper().startswith("SKIP\n"):
         print(f"partner: skipped reply in {channel}", flush=True)
         return []
     t = re.sub(r"\n\s*\n+", "\n\n", t)
@@ -5313,8 +5321,9 @@ def guest_turn(m, history, channel, key=None, resume=None):
     lock = guest_channel_locks.setdefault(channel, threading.Lock())
     global guest_running
     waited = not lock.acquire(blocking=False)
+    place = key if resume else channel  # a follow-up's message is in its thread, not in the channel
     if waited:
-        react(channel, m["id"], "⏳")
+        react(place, m["id"], "⏳")
         guest_running += 1  # a queued request holds off a restart too, so it isn't dropped
         try:
             lock.acquire()
@@ -5329,7 +5338,7 @@ def guest_turn(m, history, channel, key=None, resume=None):
     finally:
         lock.release()
         if waited:
-            call("DELETE", f"https://discord.com/api/v10/channels/{channel}/messages/{m['id']}"
+            call("DELETE", f"https://discord.com/api/v10/channels/{place}/messages/{m['id']}"
                            f"/reactions/{urllib.parse.quote('⏳')}/@me")
 
 
