@@ -66,6 +66,13 @@ class TestGate(unittest.TestCase):
             [t.join(10) for t in ts]
         self.assertEqual(got, {"chat-a": True, "chat-b": False})
 
+    def test_new_message_stays_marked_new_when_something_was_posted_after_it(self):
+        old, new, after = msg(10, "older"), msg(20, "robin you up?"), msg(30, "a scheduled post", who="1")
+        seen = []
+        ns = load(gate=lambda history, nudge, count, images: seen.extend(history[-count:]) or False)
+        ns["_decide"]([old, new, after], [new])
+        self.assertEqual(seen, [new, after])
+
 
 class TestSkip(unittest.TestCase):
     def decide(self, out):

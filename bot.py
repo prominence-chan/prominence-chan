@@ -1218,7 +1218,10 @@ def _decide(history, new_msgs, earlier=""):
     # pings and "!" always go straight to the writer; everything else is judged by the cheap
     # model first, so the expensive one only runs when a reply is actually wanted
     if not any(forced(m) for m in new_msgs):
-        verdict = gate(history, nudge, len(new_msgs), images)
+        # counted from the oldest new message: other posts (its own, or a task handled elsewhere) may have landed
+        # after it, and the last len(new_msgs) lines would then show the gate those instead
+        since = sum(int(m["id"]) >= int(new_msgs[0]["id"]) for m in history)
+        verdict = gate(history, nudge, max(since, len(new_msgs)), images)
         if verdict is False:
             return []
         if verdict:  # the keyword guess may still say "stay quiet"; the gate read the context
