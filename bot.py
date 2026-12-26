@@ -347,7 +347,7 @@ def set_opted_out(user_id, out):
     ids = opted_out_ids()
     try:
         if _optouts["bad"]:  # keep the damaged file for the owner to look at before writing over it
-            shutil.copyfile(OPTOUT_FILE, f"{OPTOUT_FILE}.corrupt-{int(time.time())}")
+            shutil.copyfile(OPTOUT_FILE, f"{OPTOUT_FILE}.corrupt-{int(time.time())}.json")  # .json: gitignored
         elif os.path.exists(OPTOUT_FILE):
             open(OPTOUT_FILE).close()  # there but unreadable: writing now would drop whoever is in it
     except OSError as e:

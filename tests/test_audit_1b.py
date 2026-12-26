@@ -44,7 +44,7 @@ class OptOut(unittest.TestCase):
         self.assertTrue(self.set("22", False))
         self.assertEqual(self.saved(), ["11"])
         self.assertEqual(self.ids(), {"11"})
-        aside, = glob.glob(self.path + ".corrupt-*")
+        aside, = glob.glob(self.path + ".corrupt-*.json")  # .json: gitignored, it holds user ids
         with open(aside) as f:
             self.assertEqual(f.read(), '["11", "22", "3')
 
