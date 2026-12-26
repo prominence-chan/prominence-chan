@@ -18,7 +18,7 @@ def click(x, y):
 def scroll(x, y, n):
     post(Q.CGEventCreateMouseEvent(None, Q.kCGEventMouseMoved, (float(x), float(y)), Q.kCGMouseButtonLeft))
     for _ in range(abs(int(n))):
-        post(Q.CGEventCreateScrollWheelEvent(None, Q.kCGScrollEventUnitLine, 1, -5 if int(n) > 0 else 5)); time.sleep(0.02)
+        post(Q.CGEventCreateScrollWheelEvent(None, Q.kCGScrollEventUnitLine, 1, -1 if int(n) > 0 else 1)); time.sleep(0.02)
 
 if __name__ == "__main__":
     cmd = sys.argv[1]

@@ -52,6 +52,7 @@
   "preflight_soon_tags": ["exam", "deadline"],
   "upstream_repo": "prominence-chan/prominence-chan",
   "upstream_branch": "main",
+  "upstream_url": "",
   "upstream_skip": [],
   "upstream_auto_hours": 36,
   "upstream_auto_simple": true,

@@ -3,7 +3,7 @@
   QUIET_BOOT=1 nohup nice python3 supervise.py >> bot.log 2>&1 &
 
 - bot.py exits with code 75 when it restarts itself (selfupdate.py restart): start it again right away.
-- If it dies within TRIAL_SECONDS of such a restart, the update broke it: put the snapshot taken
+- If it crashes within TRIAL_SECONDS of such a restart, the update broke it: put the snapshot taken
   before the update back, tell the owner, and start again.
 - A clean exit (0: bot.py was killed or Ctrl-C'd, e.g. an agent "restarting" it by hand): start it
   again right away, like a restart. It still counts toward the crash limit so a kill loop can't spin.
@@ -66,19 +66,33 @@ def reload_self():
 
 
 def stop(signum, frame):
+    # only unwind here: main() may be inside child.wait(), which holds Popen's lock, so waiting for the
+    # child in this handler would never see it exit
+    signal.signal(signal.SIGTERM, signal.SIG_IGN)
+    signal.signal(signal.SIGINT, signal.SIG_IGN)
+    sys.exit(0)
+
+
+def stop_child():
     if child and child.poll() is None:
         child.send_signal(signal.SIGTERM)
         try:
             child.wait(15)
         except subprocess.TimeoutExpired:
             child.kill()
-    sys.exit(0)
 
 
 def main():
-    global child
     signal.signal(signal.SIGTERM, stop)
     signal.signal(signal.SIGINT, stop)
+    try:
+        run()
+    finally:
+        stop_child()
+
+
+def run():
+    global child
     crashes = []
     env = {**os.environ, "PROMINENCE_SUPERVISED": "1"}
     while True:
@@ -102,7 +116,7 @@ def main():
             log(f"bot.py restarting for an update: {(trial or {}).get('why', '?')}")
             reload_self()
             continue
-        if trial and lived < TRIAL_SECONDS:
+        if trial and code != 0 and lived < TRIAL_SECONDS:  # 0: killed on purpose, says nothing about the update
             # it died during the trial period after an update: undo the update
             os.remove(TRIAL_FILE)
             if rollback(trial):

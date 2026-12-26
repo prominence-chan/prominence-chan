@@ -10,6 +10,8 @@ import json, os, re, sys
 import attribution
 
 HERE = os.path.dirname(os.path.abspath(__file__))
+if os.environ.get("PROMINENCE_CONFIG"):  # absolute, so helpers started from another folder read the same file
+    os.environ["PROMINENCE_CONFIG"] = os.path.abspath(os.path.expanduser(os.environ["PROMINENCE_CONFIG"]))
 CONFIG_FILE = os.environ.get("PROMINENCE_CONFIG") or os.path.join(HERE, "config.json")
 
 try:
@@ -59,7 +61,8 @@ def get_dict(key):
     return {str(k): v for k, v in value.items() if not str(k).startswith("_")}
 
 
-DATA_DIR = os.path.abspath(os.path.expanduser(get("data_dir") or HERE))  # state, logs, the index db
+# state, logs, the index db. A relative path is from this folder, not the cwd: the helpers run from anywhere
+DATA_DIR = os.path.abspath(os.path.join(HERE, os.path.expanduser(get("data_dir") or HERE)))
 
 
 def data(name):
@@ -137,7 +140,7 @@ UPSTREAM_BRANCH = get("upstream_branch", "main")
 
 def token():
     """The bot token; exits with a clear message if there isn't one."""
-    tok = os.environ.get("DISCORD_TOKEN") or _cfg.get("token")
+    tok = os.environ.get("DISCORD_TOKEN") or get("token")
     if not tok:
         for path in (data("token.txt"), os.path.join(HERE, "token.txt")):
             if os.path.exists(path):

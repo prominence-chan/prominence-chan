@@ -11,9 +11,12 @@ import config  # noqa: E402
 
 def main():
     try:
-        sid = json.load(sys.stdin).get("session_id") or ""
+        payload = json.load(sys.stdin)
     except ValueError:
         return
+    if payload.get("agent_id"):  # a subagent's tool call: leave it for the main agent, which writes the reply
+        return
+    sid = payload.get("session_id") or ""
     path = os.environ.get("PROMINENCE_STEER_FILE") or config.data(f"steer_{sid}.json")
     if not (sid or os.environ.get("PROMINENCE_STEER_FILE")) or not os.path.exists(path):
         return
