@@ -5,7 +5,7 @@
 
 <emoji> is a normal emoji (⭐), a server emoji as :name:, name:id or <:name:id>, or several
 comma-separated."""
-import json, re, sys, urllib.parse, urllib.request
+import json, re, sys, urllib.error, urllib.parse, urllib.request
 
 import config
 
@@ -24,12 +24,16 @@ def main(args):
     if len(args) >= 3 and args[0] == "last":
         who, emoji, channel = args[1].lower(), args[2], (args[3] if len(args) > 3 else GENERAL)
         msgs = call("GET", f"https://discord.com/api/v10/channels/{channel}/messages?limit=50")
+        nicks = {}
         def names(m):
             a = m["author"]
-            return {(a.get("global_name") or "").lower(), a["username"].lower(),
-                    ((m.get("member") or {}).get("nick") or "").lower()}
-        hit = next((m for m in msgs if who in names(m)), None) or \
-            next((m for m in msgs if any(who in n for n in names(m) if n)), None)  # exact name first, then part of one
+            return {(a.get("global_name") or "").lower(), a["username"].lower(), nicks.get(a["id"], "")}
+        def exact():
+            return next((m for m in msgs if who in names(m)), None)
+        hit = exact()
+        if not hit:  # not a username or display name: try nicknames, and only then part of a name
+            nicks = nicknames(channel, args[1])
+            hit = exact() or next((m for m in msgs if any(who in n for n in names(m) if n)), None)
         if not hit:
             sys.exit(f"no recent message from {who}")
         mid, msg = hit["id"], hit
@@ -45,6 +49,17 @@ def main(args):
                     f"/reactions/{urllib.parse.quote(e)}/@me")
         print("reacted", e)
         log(channel, mid, msg, e)
+
+
+def nicknames(channel, query):
+    """User id -> server nickname (lowercase) for members matching `query`: fetched messages don't carry them."""
+    try:
+        guild = call("GET", f"https://discord.com/api/v10/channels/{channel}").get("guild_id")
+        found = call("GET", f"https://discord.com/api/v10/guilds/{guild}/members/search"
+                            f"?query={urllib.parse.quote(query)}&limit=100") if guild else []
+    except urllib.error.HTTPError:  # the names on the messages still work
+        return {}
+    return {m["user"]["id"]: (m.get("nick") or "").lower() for m in found}
 
 
 def log(channel, mid, msg, emoji):

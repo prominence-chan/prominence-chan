@@ -27,7 +27,7 @@ GENERAL = config.MAIN_CHANNEL
 OWNER = config.OWNER_ID
 
 
-def api(method, path, body=None, reason=None):
+def api(method, path, body=None, reason=None, missing_ok=False):
     headers = {"Authorization": f"Bot {TOKEN}", "User-Agent": "DiscordBot (https://claude.com, 1.0)",
                "Content-Type": "application/json"}
     if reason:
@@ -39,6 +39,8 @@ def api(method, path, body=None, reason=None):
             raw = r.read()
             return json.loads(raw) if raw else {}
     except urllib.error.HTTPError as e:
+        if e.code == 404 and missing_ok:
+            return None
         sys.exit(f"discord said {e.code}: {e.read()[:300].decode(errors='replace')}")
 
 
@@ -46,9 +48,10 @@ def guild():
     return api("GET", f"/channels/{GENERAL}")["guild_id"]
 
 
-def find(g, query):
+def find(g, query, left_ok=False):
     if query.isdigit():
-        return api("GET", f"/guilds/{g}/members/{query}")
+        m = api("GET", f"/guilds/{g}/members/{query}", missing_ok=left_ok)
+        return m or {"user": api("GET", f"/users/{query}"), "roles": []}  # someone who already left
     q = query.lower().lstrip("@")
     members, after = [], "0"
     while True:  # 1000 a page: stopping at the first could miss them, or settle on someone else's partial match
@@ -123,7 +126,8 @@ def main(argv):
     if cmd == "find":
         print(label(find(g, args[0])))
     elif cmd in ("timeout", "untimeout", "kick", "ban"):
-        m = find(g, args[0])
+        # a ban works on an id that isn't in the server (any more); the rest need a member
+        m = find(g, args[0], left_ok=True) if cmd == "ban" else find(g, args[0])
         if m["user"]["id"] == OWNER:
             sys.exit("not doing that to the owner")
         if cmd == "timeout":

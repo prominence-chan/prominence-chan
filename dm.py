@@ -153,8 +153,9 @@ def ask(question, wait_min):
     with open(ASK_LOCK, "w") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)  # one open question at a time
         qid = str(uuid.uuid4())
-        with open(ASK_FILE, "w") as f:
+        with open(ASK_FILE + ".tmp", "w") as f:  # swapped in whole: bot.py deletes one it can't parse
             json.dump({"id": qid, "pid": os.getpid(), "time": time.time()}, f)
+        os.replace(ASK_FILE + ".tmp", ASK_FILE)
         try:
             send(question)
             deadline = time.time() + wait_min * 60
