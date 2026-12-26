@@ -864,6 +864,8 @@ def only_reply(out):
 
 
 AUTH_FAILURE = re.compile(r"\s*(Failed to authenticate\b|Invalid API key\b|OAuth (token|session) (has )?expired)", re.I)
+# the CLI's usage-limit notices ("You've hit your weekly limit · resets 8pm") are outages too, never answers
+USAGE_LIMIT = re.compile(r"\s*(Claude AI usage limit reached|You've hit your (weekly|daily|session|usage|5-hour)? ?limit)", re.I)
 auth_alerted = [0.0]  # when the owner was last told the claude login is dead
 
 
@@ -885,9 +887,7 @@ def api_failed(out):
             except Exception as e:
                 print("auth alert error:", repr(e), flush=True)
         return True
-    # the CLI's usage-limit notices ("You've hit your weekly limit · resets 8pm") are outages too, never answers
-    if re.match(r"\s*(Claude AI usage limit reached|You've hit your (weekly|daily|session|usage|5-hour)? ?limit)", out or "",
-                re.I):
+    if USAGE_LIMIT.match(out or ""):
         print(f"claude usage limit: {out[:100]!r}", flush=True)
         return True
     return bool(re.match(r"\s*API Error\b", out or ""))
@@ -3013,7 +3013,7 @@ def keep_result(prev, new):
     new, prev = (new or "").strip(), (prev or "").strip()
     if not new or re.fullmatch(r"\(?no response (requested|needed)\.?\)?", new, re.I):
         return prev
-    failed = lambda t: bool(re.match(r"\s*API Error\b", t) or AUTH_FAILURE.match(t))
+    failed = lambda t: bool(re.match(r"\s*API Error\b", t) or AUTH_FAILURE.match(t) or USAGE_LIMIT.match(t))
     if not prev or failed(prev):
         return new
     if failed(new) or new in prev:
@@ -3060,7 +3060,8 @@ def tidy(text):
         return text
     parts = re.split(r"(```.*?(?:```|$))", text, flags=re.S)
     for i in range(0, len(parts), 2):  # odd parts are code blocks
-        parts[i] = re.sub(r"\*\*([^*\n]+)\*\*", r"\1", parts[i])
+        # inline code is matched too, just to step over it: `x**2 + y**2` isn't bold
+        parts[i] = re.sub(r"`[^`\n]*`|\*\*((?:`[^`\n]*`|[^*`\n])+)\*\*", lambda m: m.group(1) or m.group(0), parts[i])
         parts[i] = re.sub(r"(^|\n\n)([A-Z])(?=[a-z']|\s)", lambda m: m.group(1) + m.group(2).lower(), parts[i])
     return "".join(parts)
 
@@ -3236,7 +3237,7 @@ def dm_allow(user_id, n):
         b = limits.get(user_id) or {"tokens": DM_BANK, "at": now, "warned": False}
         b["tokens"] = min(DM_BANK, b["tokens"] + (now - b["at"]) * DM_BANK / DM_REFILL_SECONDS)
         b["at"] = now
-        ok = min(n, int(b["tokens"]))
+        ok = max(0, min(n, int(b["tokens"])))  # dm_charge can leave the bank in debt: that isn't a negative count
         b["tokens"] -= ok
         warn = ok < n and not b.get("warned")
         if ok < n:
@@ -3270,6 +3271,8 @@ def unclaimed_steers():
     for f in [f for f in os.listdir(config.DATA_DIR) if f.startswith("steer_") and f.endswith(".json")]:
         try:
             items = json.load(open(config.data(f)))
+            if not any(it.get("id") in steer_items for it in items):
+                continue  # a public task's file, its agent still has to pick these up
             os.remove(config.data(f))
         except (OSError, ValueError):
             continue
