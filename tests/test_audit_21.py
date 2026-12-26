@@ -79,7 +79,9 @@ class Dm(unittest.TestCase):
 
     def test_react_keeps_a_leading_a_in_the_emoji_name(self):
         urls = []
-        with mock.patch.object(dm, "api", lambda *a: [{"id": "3", "author": {"id": "1"}}]), \
+        # OWNER is pinned: in a whole-suite run another file may have loaded config first
+        with mock.patch.multiple(dm, OWNER="1", LOCAL=False), \
+                mock.patch.object(dm, "api", lambda *a: [{"id": "3", "author": {"id": "1"}}]), \
                 mock.patch.object(dm.urllib.request, "urlopen", lambda r, timeout=None: urls.append(r.full_url)):
             for e in ("apple:123", "<a:apple:123>", "<:apple:123>"):
                 quiet(dm.react, e)
