@@ -2387,6 +2387,10 @@ def unmute(user_id, retry=30):
     entry = _load_mutes().get(user_id)
     if entry is None:
         return
+    left = entry["until"] - time.time()
+    if left > 1:  # extended since this timer was set: wait out the rest
+        threading.Timer(left, unmute, [user_id]).start()
+        return
     url = f"https://discord.com/api/v10/channels/{CHANNEL}/permissions/{user_id}"
     before = entry["before"]
     if before:

@@ -1,6 +1,7 @@
 """Replied-to messages the bot may not read, and extended mutes, in bot.py.
 Run: python3 -m unittest tests.test_audit_23b -v   (hermetic: bot.py is never run, only single functions)"""
 import ast, os, tempfile, time, unittest
+from unittest import mock
 
 HERE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
@@ -61,3 +62,28 @@ class TestRepliedToQuote(unittest.TestCase):
 
     def test_others_are(self):
         self.assertEqual(self.log(reply("6", "hey all")), "u5 (replying to u6: 'hey all'): look")
+
+
+class TestExtendedMute(unittest.TestCase):
+    def test_first_timer_does_not_end_an_extended_mute(self):
+        call, timers, now = mock.Mock(return_value={}), [], [1000.0]
+        mutes = {}
+        ns = bot_funcs("mute_in_channel", "unmute", call=call, CHANNEL="3", SEND_MESSAGES=1 << 11,
+                       time=mock.Mock(time=lambda: now[0]), _load_mutes=lambda: dict(mutes),
+                       _set_mute=lambda u, e: mutes.update({u: e}) if e else mutes.pop(u, None),
+                       threading=mock.Mock(Timer=lambda s, fn, args: timers.append((now[0] + s, fn, args)) or mock.Mock()))
+        ns["mute_in_channel"]("7", 60)
+        now[0] += 40
+        ns["mute_in_channel"]("7", 60)
+        lifted = []
+        while timers:
+            timers.sort(key=lambda t: t[0])
+            now[0], fn, args = timers.pop(0)
+            fn(*args)
+            if "7" not in mutes and not lifted:
+                lifted.append(now[0])
+        self.assertEqual(lifted, [1100.0])
+
+
+if __name__ == "__main__":
+    unittest.main()
