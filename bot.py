@@ -1677,7 +1677,7 @@ def recent(count=50):
 
 ADMIN_COMMANDS = ("/admin", "/remove-admin", "/op", "/unop")
 IMITATE_OUTPUT = ("Running /imitate", "/imitate:", "Usage: /imitate", "No user found:",
-                  "No messages found for", "Now talking as", "learning from", "is muted here for")
+                  "No messages found for", "Now talking as", "is muted here for")
 ADMIN_MARK = "⚙"  # every bot reply to an admin command starts with this, so it can be filtered
 
 
@@ -1690,7 +1690,8 @@ def control_traffic(m):
     if m["author"]["id"] == BOT_ID:
         body = text.strip("`").strip()
         return (body.startswith(ADMIN_MARK) or "dmin instructions" in body or "/admin:" in body
-                or "booted in" in body or "switched to" in body
+                # everyday words too, so only in a code block, which is how the bot posts these
+                or (text.startswith("```") and ("booted in" in body or "switched to" in body))
                 or any(marker in body for marker in IMITATE_OUTPUT))
     return False
 

@@ -117,6 +117,20 @@ class TestSamples(unittest.TestCase):
         self.assertLessEqual(max(map(len, got)), 300)
 
 
+class TestControlTraffic(unittest.TestCase):
+    def setUp(self):
+        self.f = load({"control_traffic", "ADMIN_COMMANDS", "IMITATE_OUTPUT", "ADMIN_MARK"}, BOT_ID="bot")["control_traffic"]
+
+    def test_ordinary_replies_stay_visible(self):
+        for text in ("i switched to linux last year", "still learning from my mistakes", "it booted in 4 seconds"):
+            self.assertFalse(self.f(msg(1, "bot", text)), text)
+
+    def test_command_output_is_still_hidden(self):
+        for text in ("```\n✻ switched to dry texter mode · now x\n```", "```\n✻ x is online · booted in y mode\n```",
+                     "```\n⎿ Found 9 messages from x, learning from 9\n  Now talking as x.\n```", "```\n⚙ x is now an admin\n```"):
+            self.assertTrue(self.f(msg(1, "bot", text)), text)
+
+
 class TestGateway(unittest.TestCase):
     def run_gateway(self, events, presence_file=None):
         """stay_online over a scripted connection whose clock moves 0.05s a frame. Returns what it sent."""
