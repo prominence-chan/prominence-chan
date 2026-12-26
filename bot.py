@@ -5748,7 +5748,7 @@ def status_tool():
             "Otherwise never bring it up.")
 
 
-_emoji_cache = {"at": 0.0, "list": []}
+_emoji_cache = {"at": float("-inf"), "list": []}  # not 0: monotonic starts near 0 when the machine boots
 
 
 def server_emoji():
@@ -5807,6 +5807,8 @@ def own_reactions(history, guild=None):
     """A short block of the bot's recent reactions in this server's other messages/channels (not ones
     already visible in `history`), so 'why did you heart that' has an answer. '' if none."""
     guild = guild or current_guild()
+    if not guild:
+        return ""  # DM reactions are logged with no guild: they'd all match, showing one person's DMs to another
     seen = {h["id"] for h in history}
     try:
         lines = open(REACT_LOG).read().splitlines()[-200:]
@@ -5847,13 +5849,16 @@ def emoji_for_api(token):
 def react_target(who, msgs):
     """The newest message in `msgs` whose author goes by `who` (display name, username or alias)."""
     who = who.strip().lstrip("@").lower()
+    partial = None  # used only if nobody has exactly that name: "sam" isn't samantha when sam is here too
     for m in reversed(msgs):
         a = m["author"]
         names = {name(m).lower(), (a.get("username") or "").lower(), (a.get("global_name") or "").lower()}
         names |= {n.lower() for n in aliases(a)}
-        if who in names or any(n and (n.startswith(who) or who in n.split()) for n in names):
+        if who in names:
             return m
-    return None
+        if not partial and any(n and (n.startswith(who) or who in n.split()) for n in names):
+            partial = m
+    return partial
 
 
 def take_react(out, new_msgs, history=()):
@@ -6050,10 +6055,12 @@ def idea_watch():
     known = []
     try:
         for line in open(GAPS_FILE).readlines()[-40:]:
-            g = json.loads(line)
+            g = _json_or_none(line)
+            if not g or not g.get("gap"):
+                continue  # one bad line mustn't hide the ideas after it, or they get filed again
             outcome = (g.get("outcome") or "").strip()
             known.append("- " + g["gap"][:200] + (f" -> {outcome[:120]}" if outcome else ""))
-    except (OSError, ValueError, KeyError):
+    except OSError:
         pass
     prompt = IDEA_WATCH.format(known_as=f"{NAMES[MODE]} ({', '.join(NAME_WORDS)}, \"the bot\", shown as YOU)",
                                known="\n".join(known) or "(none)", history=fmt(msgs[-80:]))
@@ -6130,7 +6137,8 @@ def status_check():
         dm_lines = open(DM_LOG).read().splitlines()
     except OSError:
         dm_lines = []
-    new_dms = [json.loads(l) for l in dm_lines[status["dm_lines"]:]]
+    # skip a torn line: raising here would leave dm_lines where it is and fail every later check too
+    new_dms = [d for d in map(_json_or_none, dm_lines[status["dm_lines"]:]) if d]
     pings = sum(1 for m in msgs if pinged(m))
     ours = sum(1 for m in msgs if m["author"]["id"] == BOT_ID)
     stats = (f"{len(msgs)} messages in #general, {pings} of them pinging you, {ours} sent by you; "
