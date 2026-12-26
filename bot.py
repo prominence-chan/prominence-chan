@@ -5442,21 +5442,25 @@ def troll_muted(user_id):
     return troll_state().get(user_id, {}).get("muted_until", 0) > time.time()
 
 
+troll_lock = threading.Lock()  # runs in different channels can end at the same moment
+
+
 def troll_count(user_id, troll):
     """Record a request as troll or real; True when this one tips them into a mute."""
-    st = troll_state()
-    now = time.time()
-    u = st.get(user_id, {"strikes": 0, "muted_until": 0})
-    u["strikes"] = max(0.0, u.get("strikes", 0) - (now - u.get("at", now)) / TROLL_DECAY_SECONDS)
-    u["at"] = now
-    if troll:
-        u["strikes"] += 1
-    muted = troll and u["strikes"] >= TROLL_LIMIT - 0.05
-    if muted:
-        u["muted_until"], u["strikes"] = time.time() + TROLL_MUTE_SECONDS, 0
-    st[user_id] = u
-    save_json(TROLL_FILE, st)
-    return muted
+    with troll_lock:
+        st = troll_state()
+        now = time.time()
+        u = st.get(user_id, {"strikes": 0, "muted_until": 0})
+        u["strikes"] = max(0.0, u.get("strikes", 0) - (now - u.get("at", now)) / TROLL_DECAY_SECONDS)
+        u["at"] = now
+        if troll:
+            u["strikes"] += 1
+        muted = troll and u["strikes"] >= TROLL_LIMIT - 0.05
+        if muted:
+            u["muted_until"], u["strikes"] = time.time() + TROLL_MUTE_SECONDS, 0
+        st[user_id] = u
+        save_json(TROLL_FILE, st)
+        return muted
 
 
 guest_channel_locks = {}  # one work-mode run at a time per code channel
@@ -5621,7 +5625,7 @@ def finish_bit(bit):
         bits = json.load(open(BITS_FILE))
     except (OSError, ValueError):
         return
-    json.dump([b for b in bits if b != bit], open(BITS_FILE, "w"))
+    save_json(BITS_FILE, [b for b in bits if b != bit])  # atomic: a full disk keeps the other bits
     print(f"bit done: {bit['hint'][:60]!r}", flush=True)
 
 
@@ -5700,7 +5704,20 @@ def elsewhere_worker():
             # {"replies": [...], "memo": "..."}): posted as is, like next_general_reply.json is for #general
             sfile = config.data(f"next_reply_{channel}.json")
             if owner and os.path.exists(sfile):
-                scripted = json.load(open(sfile)); os.remove(sfile)
+                try:
+                    scripted = json.load(open(sfile))
+                    if not all(isinstance(line, str) for line in scripted["replies"]) or isinstance(
+                            scripted["replies"], str):
+                        raise TypeError("replies must be a list of strings")
+                except (ValueError, KeyError, TypeError) as e:
+                    # set it aside, or it would swallow every ping of theirs here; this one gets the usual answer
+                    os.replace(sfile, sfile + ".bad")
+                    print(f"scripted reply in {channel} is malformed, set aside: {e!r}", flush=True)
+                    scripted = None
+            else:
+                scripted = None
+            if scripted:
+                os.remove(sfile)
                 ids = []
                 for i, line in enumerate(scripted["replies"]):
                     typing(channel); time.sleep(min(1 + len(line) / 15, 4))
