@@ -668,6 +668,13 @@ def _json_or_none(line):
         return None
 
 
+def may_quote(ref, m):
+    """Whether `ref`, the message `m` replies to, may be shown: quoting someone doesn't undo their "?", /optout or
+    place on the ignore list. (Replying to your own is fine: you were let in, and in DMs only the "?" counts.)"""
+    own = (ref.get("author") or {}).get("id") == (m.get("author") or {}).get("id")
+    return not hidden(ref, dm=own) and (own or not opted_out(ref))
+
+
 def images_in(msgs, limit=4):
     """Local JPEG copies of the image attachments in `msgs` (the newest `limit`), downscaled when
     big. Copies are deleted after an hour; failures are skipped."""
@@ -682,7 +689,7 @@ def images_in(msgs, limit=4):
     expanded, seen = [], set()
     for m in msgs:
         for x in (m.get("referenced_message"), m):
-            if x and x.get("id") and x["id"] not in seen:
+            if x and x.get("id") and x["id"] not in seen and (x is m or may_quote(x, m)):
                 seen.add(x["id"])
                 expanded.append(x)
     wanted = [(m, k, a) for m in expanded for k, a in enumerate(m.get("attachments", []))

@@ -1,0 +1,46 @@
+"""Replied-to messages the bot may not read, and extended mutes, in bot.py.
+Run: python3 -m unittest tests.test_audit_23b -v   (hermetic: bot.py is never run, only single functions)"""
+import ast, os, tempfile, time, unittest
+
+HERE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+
+
+def bot_funcs(*names, **ns):
+    """Single functions out of bot.py (importing it would connect to Discord)."""
+    with open(os.path.join(HERE, "bot.py")) as f:
+        tree = ast.parse(f.read())
+    for node in tree.body:
+        if isinstance(node, ast.FunctionDef) and node.name in names:
+            exec(compile(ast.Module([node], []), "bot.py", "exec"), ns)
+    return ns
+
+
+def gates(out=(), ignored=()):
+    return {"budget_blocked": lambda m: False, "ignored_ids": lambda: set(ignored), "pinged": lambda m: False,
+            "opted_out_ids": lambda: set(out)}
+
+
+def reply(ref_author, content="", asker="5"):
+    ref = {"id": "7", "content": content, "author": {"id": ref_author, "username": "u" + ref_author},
+           "attachments": [{"filename": "a.png", "url": "https://files.example/a.png", "size": 9}]}
+    return {"id": "8", "content": "look", "author": {"id": asker, "username": "u" + asker}, "referenced_message": ref}
+
+
+class TestRepliedToImages(unittest.TestCase):
+    def images(self, m, **kw):
+        with tempfile.TemporaryDirectory() as d:
+            with open(os.path.join(d, "7-0.jpg"), "w") as f:  # already downloaded, so nothing is fetched
+                f.write("x")
+            ns = bot_funcs("images_in", "may_quote", "hidden", "opted_out", os=os, time=time, IMAGE_DIR=d,
+                           IMAGE_KEEP=3600, IMAGE_MAX_DOWNLOAD=99, is_image=lambda a: True, is_video=lambda a: False,
+                           **gates(**kw))
+            return len(ns["images_in"]([m]))
+
+    def test_unreadable_authors(self):
+        self.assertEqual(self.images(reply("6"), out=["6"]), 0)
+        self.assertEqual(self.images(reply("6"), ignored=["6"]), 0)
+        self.assertEqual(self.images(reply("6", "? not for the bot")), 0)
+
+    def test_others_and_own_still_work(self):
+        self.assertEqual(self.images(reply("6")), 1)
+        self.assertEqual(self.images(reply("5"), out=["5"], ignored=["5"]), 1)  # a DM: /optout is about the server
