@@ -112,6 +112,18 @@ class TestCli(Store):
         for cmd in ("show", "edit"):
             self.assertEqual(self.cli(cmd)[0], 1)
 
+    def test_editing_an_event_workflow_keeps_its_pending_trigger(self):
+        self.cli("add", "t", "--name", "ev", "--event")
+        self.cli("trigger", "ev")
+        self.cli("edit", "ev", "--times", "3")
+        self.assertEqual([w["id"] for w in wf.due()], ["ev"])
+
+    def test_until_with_a_time_ends_then(self):
+        self.cli("add", "t", "--name", "u", "--every", "1h", "--until", "2099-01-02 22:00")
+        self.assertEqual(self.get("u")["until"], ts("2099-01-02 22:00"))
+        self.cli("edit", "u", "--until", "2099-01-02")  # a bare date still means through the end of it
+        self.assertEqual(self.get("u")["until"], ts("2099-01-02 00:00") + 86399)
+
 
 class TestPromises(Store):
     def test_curly_apostrophe_and_vague_hours(self):

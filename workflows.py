@@ -87,6 +87,11 @@ def parse_time(s):
     raise ValueError(f"can't read time {s!r} (use YYYY-MM-DD HH:MM, local time)")
 
 
+def parse_until(s):
+    """A bare date runs through the end of that day; one with a time ends right then."""
+    return parse_time(s) + (0 if ":" in s else 86399)
+
+
 ALIASES = {"@hourly": "0 * * * *", "@daily": "0 0 * * *", "@weekly": "0 0 * * 0", "@monthly": "0 0 1 * *"}
 NAMES = {"jan": 1, "feb": 2, "mar": 3, "apr": 4, "may": 5, "jun": 6, "jul": 7, "aug": 8, "sep": 9,
          "oct": 10, "nov": 11, "dec": 12, "sun": 0, "mon": 1, "tue": 2, "wed": 3, "thu": 4, "fri": 5,
@@ -536,7 +541,7 @@ def main(argv):
                 wid = slug(opts.get("name") or task[:30], data["workflows"])
                 w = {"id": wid, "name": opts.get("name") or task.strip()[:40], "task": task.strip(),
                      "schedule": sched, "created": time.time(), "runs": 0, "enabled": True,
-                     "until": parse_time(opts["until"]) + 86399 if opts.get("until") else None,
+                     "until": parse_until(opts["until"]) if opts.get("until") else None,
                      "times": int(opts["times"]) if opts.get("times") else None, "state": "",
                      "timeout": int(opts["timeout"]) * 60 if opts.get("timeout") else None,
                      "history": []}
@@ -585,13 +590,14 @@ def main(argv):
                     w["schedule"], w["runs"], w["finished"], w["enabled"] = sched, 0, None, True
                     w["rearmed"] = w.get("rearmed", 0) + 1
                 if opts.get("until"):
-                    w["until"] = parse_time(opts["until"]) + 86399
+                    w["until"] = parse_until(opts["until"])
                 if opts.get("times"):
                     w["times"] = int(opts["times"])
                 if opts.get("timeout"):
                     w["timeout"] = int(opts["timeout"]) * 60
                 _apply_opts(w, opts)
-                if sched or opts.get("until") or opts.get("times"):
+                # an event one's next_run is a pending trigger, not something --until/--times can recompute
+                if sched or ((opts.get("until") or opts.get("times")) and "on" not in w["schedule"]):
                     w["next_run"] = next_after(w, time.time(), data.get("frame", 0))
             print("updated " + _line(w))
         elif cmd in ("pause", "resume", "rm", "run", "state"):
