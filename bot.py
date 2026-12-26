@@ -5,7 +5,7 @@ connection only to show as online. Boots at random as a dry texter or an anime g
 """
 if __name__ != "__main__":  # importing this would boot a second live bot that talks in the main channel
     raise ImportError("bot.py is the running bot, not a library: copy the function you need out via ast instead of importing it")
-import base64, collections, getpass, io, json, math, mimetypes, os, queue, random, re, shutil, signal, socket, subprocess, sys, tempfile, threading, time, uuid, zipfile
+import base64, collections, getpass, io, json, math, mimetypes, os, queue, random, re, shlex, shutil, signal, socket, subprocess, sys, tempfile, threading, time, uuid, zipfile
 import email.utils, http.client, urllib.error, urllib.parse, urllib.request
 
 import config  # settings: config.json / env vars (see config.example.json)
@@ -2676,7 +2676,7 @@ owner_job = {}      # what the main agent is working on: {"text", "started", "si
 # - steer: about the running task, so it goes into that agent mid-run (steer_hook.py, at its next tool call)
 # - new: unrelated, so a parallel agent (forked from the same session) takes it and replies on its own
 STEER_SETTINGS = json.dumps({"hooks": {"PostToolUse": [{"matcher": "*", "hooks": [
-    {"type": "command", "command": f"python3 {os.path.join(HERE, 'steer_hook.py')}", "timeout": 10}]}]}})
+    {"type": "command", "command": f"python3 {shlex.quote(os.path.join(HERE, 'steer_hook.py'))}", "timeout": 10}]}]}})
 SIDE_NEWS_FILE = config.data("side_news.json")  # what parallel agents did, for the main session's next turn
 steer_items = {}     # message id -> the message, for steers the running agent hasn't picked up yet
 workflow_proc = None  # the running scheduled workflow, likewise
@@ -2770,7 +2770,7 @@ def dm_parts(text):
     """Split a reply on blank lines (outside code blocks): each part is its own message."""
     parts, cur, fenced = [], [], False
     for line in text.splitlines():
-        if line.strip().startswith("```"):
+        if line.count("```") % 2:  # a one-line ```block``` opens and closes; a fence can also start mid-line
             fenced = not fenced
         if not line.strip() and not fenced:
             parts, cur = parts + (["\n".join(cur)] if cur else []), []
@@ -2808,12 +2808,16 @@ def send_dm(channel, text):
 def dm_text(m, images=False):
     """Message text plus links to any attachments (with images=True, local copies of the images
     for an agent to open with Read)."""
-    files = [a["url"] for a in m.get("attachments", []) if not (images and (is_image(a) or is_video(a)))]
+    ref = m.get("referenced_message") or {}
+    copies = images_in([m]) if images else []
+    # images_in() keeps only the newest few and skips failed downloads: link those, or the agent never hears of them
+    saved = {os.path.basename(f) for f in copies}
+    files = [a["url"] for x in (ref, m) for k, a in enumerate(x.get("attachments") or [])
+             if f"{x.get('id')}-{k}.jpg" not in saved]
     text = "\n".join([m.get("content") or "", forwarded(m)] + [f"[attachment: {u}]" for u in files]
                      + ([f"[image, saved at {f}: open it with the Read tool to see it]"
-                         for f in images_in([m]) + list(m.get("local_images") or [])]
+                         for f in copies + list(m.get("local_images") or [])]
                         if images else [f"[image: {os.path.basename(f)}]" for f in m.get("local_images") or []])).strip()
-    ref = m.get("referenced_message") or {}
     if ref.get("content"):
         who = "your" if ref.get("author", {}).get("id") == BOT_ID else "their"
         text = f"(replying to {who} message: {ref['content'][:300]!r})\n" + text
@@ -2822,8 +2826,9 @@ def dm_text(m, images=False):
 
 def dm_chat(channel, batch):
     """A friendly, helpful reply in the current mode's personality (no tools)."""
+    # the fetch can fail (network blip): the new messages alone still beat a prompt with nothing to answer
     wide = sorted((m for m in call("GET", f"https://discord.com/api/v10/channels/{channel}/messages?limit=100")
-                   or [] if not hidden(m, dm=True)), key=lambda m: int(m["id"]))
+                   or batch if not hidden(m, dm=True)), key=lambda m: int(m["id"]))
     history = wide[-30:]
     reading = typing_after(reading_time(batch), lambda: dm_typing(channel))
     general = ""
@@ -2842,7 +2847,8 @@ def dm_chat(channel, batch):
     out = take_gap(out, f"DM with {name(batch[-1])}", fmt(history[-12:]))
     out = take_status(out, batch[-1]["author"]["id"])
     reading.cancel()
-    return "" if out.upper().startswith("SKIP") else out
+    # only the marker itself means quiet: "skip it, not worth it" is a real answer
+    return "" if re.match(r"\W*(SKIP\b|(?i:skip)\W*$)", out) else out
 
 
 def refused_by_api(out):
