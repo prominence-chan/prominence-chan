@@ -6404,23 +6404,45 @@ def session_timeline(plan):
     return []
 
 
+def take_activity_request(path):
+    """The session an agent asked for in activity_now.json; the file is gone afterwards even when it's malformed,
+    or the worker would retry it in a tight loop."""
+    try:
+        with open(path) as f:
+            return json.load(f)
+    except ValueError:
+        time.sleep(1)  # maybe caught it half-written
+        with open(path) as f:
+            return json.load(f)
+    finally:
+        os.remove(path)
+
+
+def play_session(plan):
+    """Show a fake session step by step, until it's over or a request replaces it (a step can last over an hour)."""
+    for kind, name, state, seconds in session_timeline(plan):
+        set_activity(kind, name, state)
+        until = time.time() + seconds
+        while (left := until - time.time()) > 0:
+            if os.path.exists(config.data("activity_now.json")):
+                return
+            time.sleep(min(left, 5))
+
+
 def activity_worker():
     """Every 2-6 hours, a coin flip for a fake session; the model picks what, from the chat."""
     now = bool(os.environ.get("ACTIVITY_NOW"))  # ACTIVITY_NOW=1: start one right away, for testing
     until = time.time() + (5 if now else random.uniform(20 * 60, 2 * 3600))  # restarts shouldn't each start one
-    while time.time() < until and not os.path.exists(config.data("activity_now.json")):
+    # a request made while logged out waits for the login
+    while time.time() < until and not (logged_in and os.path.exists(config.data("activity_now.json"))):
         time.sleep(5)
     while True:
         forced = config.data("activity_now.json")  # an agent asked for a specific session ({"kind": "league"})
         if logged_in and os.path.exists(forced):
             try:
-                plan = json.load(open(forced)); os.remove(forced)
+                plan = take_activity_request(forced)
                 print("activity session (asked for):", plan, flush=True)
-                for kind, name, state, seconds in session_timeline(plan):
-                    if os.path.exists(forced):
-                        break  # a newer request replaces it
-                    set_activity(kind, name, state)
-                    time.sleep(seconds)
+                play_session(plan)
             except Exception as e:
                 print("activity error:", repr(e), flush=True)
             set_activity(None, None, "")
@@ -6433,14 +6455,12 @@ def activity_worker():
                             "and don't reuse the obvious picks.)")
                 plan = json.loads(out[out.index("{"):out.rindex("}") + 1])
                 print("activity session:", plan, flush=True)
-                for kind, name, state, seconds in session_timeline(plan):
-                    set_activity(kind, name, state)
-                    time.sleep(seconds)
+                play_session(plan)
             except Exception as e:
                 print("activity error:", repr(e), flush=True)
             set_activity(None, None, "")
         until = time.time() + random.uniform(*ACTIVITY_EVERY)
-        while time.time() < until and not os.path.exists(config.data("activity_now.json")):
+        while time.time() < until and not (logged_in and os.path.exists(config.data("activity_now.json"))):
             time.sleep(10)
 
 
@@ -6452,7 +6472,7 @@ def _uses_browser(command):
     base = os.path.expanduser(cd.group(1)) if cd else os.path.expanduser("~")
     for path in re.findall(r"(?:python3?|node)\s+(?:-\w+\s+)*(\S+\.(?:py|js|mjs))", command):
         try:
-            head = open(os.path.join(base, os.path.expanduser(path))).read(4000)
+            head = open(os.path.join(base, os.path.expanduser(path)), errors="replace").read(4000)
         except OSError:
             continue
         if re.search(r"playwright|puppeteer|selenium", head):
@@ -6566,7 +6586,9 @@ class BotOverlay(overlay_bridge.Backend):
                 return open(path, "rb").read()
         except OSError:
             pass
-        me = call("GET", "https://discord.com/api/v10/users/@me") or {}
+        me = call("GET", "https://discord.com/api/v10/users/@me")
+        if not me:  # a failed lookup isn't "no avatar": don't cache the default picture over the real one
+            return open(path, "rb").read() if os.path.exists(path) else None
         url = (f"https://cdn.discordapp.com/avatars/{me['id']}/{me['avatar']}.png?size=256" if me.get("avatar")
                else "https://cdn.discordapp.com/embed/avatars/0.png")
         try:
@@ -6655,18 +6677,25 @@ class BotOverlay(overlay_bridge.Backend):
         steer_or_fork(ch, [m], how)
 
     def messages(self, after, fresh=False):
-        """The bot's DM messages after `after` (not the mirrored questions), cached briefly against polling."""
+        """The bot's DM messages after `after` (not the mirrored questions), cached briefly against polling.
+        None if they couldn't be fetched."""
         now = time.monotonic()
         with overlay_lock:
             hit = overlay_cache.get(after)
             if hit and now - hit[0] < 1.5 and not fresh:
                 return hit[1]
         got = call("GET", f"https://discord.com/api/v10/channels/{owner_dm_channel}/messages?after={after}&limit=50")
+        if got is None:
+            return None
         out = []
-        for x in sorted(got or [], key=lambda x: int(x["id"])):
+        for x in sorted(got, key=lambda x: int(x["id"])):
             if x["author"]["id"] != BOT_ID or (x.get("content") or "").startswith(OVERLAY_MARK):
                 continue
             files = x.get("attachments") or []
+            # a mirrored question's 2nd+ images are posted without the mark (send() names them region-N)
+            if files and not x.get("content") and all(re.fullmatch(r"region-\d+\.\w+", a.get("filename") or "")
+                                                      for a in files):
+                continue
             out.append({"id": x["id"], "text": x.get("content") or component_text(x) or embeds_text(x),
                         "images": [a["url"] for a in files if is_image(a)],
                         "files": [{"name": a.get("filename") or "file", "url": a["url"]}
@@ -6694,7 +6723,10 @@ class BotOverlay(overlay_bridge.Backend):
         # replies); Discord on: the DM, plus anything an overlay-only turn sent meanwhile
         msgs = overlay_local.since(after)
         if owner_dm_channel and (not r.get("local") or r["route"] == "answer"):
-            msgs = sorted(self.messages(after, fresh=bool(done)) + msgs, key=lambda x: int(x["id"]))
+            dms = self.messages(after, fresh=bool(done))
+            if dms is None and age <= OWNER_MAX + 600:
+                done = False  # the app stops asking once it's done, so the answer would never show up
+            msgs = sorted((dms or []) + msgs, key=lambda x: int(x["id"]))
         return {"done": bool(done), "working": label, "route": r["route"], "messages": msgs}
 
     def media(self, key):
