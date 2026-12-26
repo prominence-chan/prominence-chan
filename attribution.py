@@ -35,11 +35,13 @@ def fixed_bio(desc, want, old=()):
     """The bio with `want` as its last line, or None when it already ends with it. Earlier attribution
     lines (the known forms, and `old`: lines enforced before a rewording) are taken out of the rest."""
     desc = (desc or "").replace("\r\n", "\n")
-    if desc.rstrip().endswith(want):
+    # an earlier, longer wording can end with `want` too: that one still has to go
+    if desc.rstrip().endswith(want) and not any(len(o) > len(want) and desc.rstrip().endswith(o) for o in old):
         return None
-    body = _OLD.sub("", desc)
+    body = desc
     for gone in sorted({want, *old}, key=len, reverse=True):
         body = body.replace(gone, "")
+    body = _OLD.sub("", body)  # after the exact lines: it would cut a piece out of them and leave the rest
     body = re.sub(r"[ \t]+\n", "\n", body)
     body = re.sub(r"\n{3,}", "\n\n", body).strip()
     body = body[:BIO_MAX - len(want) - 2].rstrip()

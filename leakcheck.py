@@ -30,13 +30,13 @@ SECRET_PATTERNS = [
     (r"\bAKIA[0-9A-Z]{16}\b", "aws key"),
     (r"\bxox[abprs]-[A-Za-z0-9-]{10,}", "slack token"),
     (r"-----BEGIN [A-Z ]*PRIVATE KEY-----", "private key"),
-    (r"(?i)\b(password|passwd|secret|api[_-]?key|token)\s*[:=]\s*['\"][^'\"\s]{8,}['\"]", "hardcoded secret"),
+    (r"(?i)(?<![A-Za-z0-9])(password|passwd|secret|api[_-]?key|token)['\"]?\s*[:=]\s*['\"][^'\"\s]{8,}['\"]", "hardcoded secret"),
 ]
 EMAIL = re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}")
 EMAIL_OK = re.compile(r"(?i)(noreply|no-reply)@|@(users\.noreply\.github\.com|example\.(com|org|net)|anthropic\.com)$")
-SNOWFLAKE = re.compile(r"(?<![\w.])\d{17,20}(?![\w.])")
-IPV4 = re.compile(r"(?<![\d.])(\d{1,3}\.){3}\d{1,3}(?![\d.])")
-HOME = re.compile(r"(/Users/|/home/|C:\\\\Users\\\\)([A-Za-z0-9._-]+)")
+SNOWFLAKE = re.compile(r"(?<![\w.])\d{17,20}(?!\w|\.\w)")  # a full stop after it is fine
+IPV4 = re.compile(r"(?<![\d.])(\d{1,3}\.){3}\d{1,3}(?!\d|\.\d)")
+HOME = re.compile(r"(/Users/|/home/|C:\\{1,2}Users\\{1,2})([A-Za-z0-9._-]+)")
 HOME_OK = {"you", "me", "user", "username", "name", "runner", "shared", "<you>", "example"}
 BAD_FILES = re.compile(r"(^|/)(token\.txt|context\.db.*|config\.json|\.env|[^/]*\.jsonl|[^/]*\.log|"
                        r"(runs|versions)/.*)$")
@@ -144,19 +144,34 @@ def diff_lines(repo=".", rng=None):
     """[(where, added line)] from git diff, plus a pseudo-line per touched file name."""
     rngs = [rng] if rng else [f"origin/{config.UPSTREAM_BRANCH}...HEAD", None]
     out = []
+
+    def git(*args):
+        # bytes, so a file that isn't UTF-8 or has bare carriage returns can't break the scan; and an error
+        # (no such range) has to stop it: no output would read as "clean"
+        r = subprocess.run(["git", "-C", repo, "-c", "core.quotepath=false", *args], capture_output=True)
+        if r.returncode:
+            raise RuntimeError(f"git {args[0]}: {r.stderr.decode(errors='replace').strip()[:300]}")
+        return r.stdout.decode(errors="replace")
     for r in rngs:
-        cmd = ["git", "-C", repo, "diff", "--no-color", "-U0"] + ([r] if r else ["HEAD"])
-        text = subprocess.run(cmd, capture_output=True, text=True).stdout
-        cur = "?"
-        for line in text.splitlines():
-            if line.startswith("+++ "):
-                cur = line[6:] if line.startswith("+++ b/") else line[4:]
-                out.append((cur, "@file " + cur))
-            elif line.startswith("+") and not line.startswith("+++"):
+        # names come from their own listing: binary, empty and renamed files have no +++ line
+        out += [(f, "@file " + f) for f in
+                git("diff", "--name-only", "-z", "--diff-filter=d", r or "HEAD").split("\0") if f]
+        cur, header = "?", True
+        for line in git("diff", "--no-color", "--no-ext-diff", "--src-prefix=a/", "--dst-prefix=b/", "-U0",
+                        r or "HEAD").split("\n"):  # not splitlines(): what follows a form feed is still that line
+            if line.startswith("diff --git "):
+                header = True
+            elif line.startswith("@@ "):
+                header = False
+            elif header and line.startswith("+++ "):
+                cur = line[4:].rstrip("\t").strip('"')  # git ends a name that has spaces with a tab
+                cur = cur[2:] if cur.startswith("b/") else cur
+            elif not header and line.startswith("+"):
                 out.append((cur, line[1:]))
     if not rng:  # new files nobody has added yet
-        for f in subprocess.run(["git", "-C", repo, "ls-files", "--others", "--exclude-standard"],
-                                capture_output=True, text=True).stdout.split():
+        for f in git("ls-files", "-z", "--others", "--exclude-standard").split("\0"):
+            if not f:
+                continue
             out.append((f, "@file " + f))
             try:
                 out += [(f, l) for l in open(os.path.join(repo, f), errors="replace")]
@@ -177,7 +192,8 @@ def file_hits(lines):
 
 def check_diff(repo=".", rng=None):
     lines = diff_lines(repo, rng)
-    return file_hits(lines) + scan([l for l in lines if not l[1].startswith("@file ")], known_ids(repo))
+    # a file's name is as public as its contents
+    return file_hits(lines) + scan([(w, l[6:] if l.startswith("@file ") else l) for w, l in lines], known_ids(repo))
 
 
 def check_text(text, where="text", repo=None):

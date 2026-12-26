@@ -100,8 +100,9 @@ def core_files():
 
 
 def set_baseline(src_dir=None):
+    names = core_files()  # needs the network: if it fails, the old baseline has to survive
     shutil.rmtree(BASE, ignore_errors=True)
-    for n in core_files():
+    for n in names:
         src = os.path.join(src_dir or HERE, n if not src_dir else os.path.basename(n))
         if not os.path.exists(src):
             src = os.path.join(HERE, n)
@@ -245,8 +246,8 @@ def batch(dry_run=False):
         run(["git", "clone", "--quiet", upstream.REMOTE, CLONE], timeout=600)
     run(["git", "fetch", "--quiet", "origin", upstream.BRANCH], cwd=CLONE)
     branch = "self-improve/" + time.strftime("%Y-%m-%d-%H%M")
-    run(["git", "checkout", "--quiet", "-B", branch, "FETCH_HEAD"], cwd=CLONE)
-    run(["git", "clean", "-fdq"], cwd=CLONE)
+    run(["git", "checkout", "--quiet", "--force", "-B", branch, "FETCH_HEAD"], cwd=CLONE)
+    run(["git", "clean", "-fdq"], cwd=CLONE)  # this and --force: nothing left of a batch that failed halfway
     prompt = PROMPT.format(result=result, entries="\n".join(entries), diff=diff[:70000] or "(no code diff)",
                            diff_path=diff_path)
     r = agent(prompt)
@@ -261,6 +262,8 @@ def batch(dry_run=False):
     if not res.get("items") or not changed:
         return None, "nothing in this batch was worth porting" + (" once the leaky parts were dropped" if dropped else "")
     for f in re.findall(r"^\s*\S+\s+(\S+\.py)$", changed, re.M):
+        if not os.path.exists(os.path.join(CLONE, f)):  # deleted by the batch
+            continue
         subprocess.run([sys.executable, "-m", "py_compile", os.path.join(CLONE, f)], check=True)
     title = res["title"].strip()[:80] or "self-improvement batch"
     body = body_text(res, len(entries))
