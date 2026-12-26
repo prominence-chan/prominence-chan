@@ -3121,6 +3121,8 @@ def owner_turn(channel, batch, retried=False, side=False):
         # a tool may already have changed something: leave the failed turn in the session instead of replaying it
         if turn.working:
             return "my model request failed mid-turn. some actions may have already run"
+        if USAGE_LIMIT.match(out):  # retrying right away can't help: say when it resets
+            return "cant, out of claude usage: " + re.sub(r"\|\d+$", "", out).lower()
         # no network (the computer just woke up, wifi dropped): wait it out and try once more
         if not retried and wait_for_api():
             if fresh and not side:  # its session was never saved, so the retry starts another one

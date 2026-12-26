@@ -111,6 +111,11 @@ class TestOwnerTurn(unittest.TestCase):
     def test_stop_stays_quiet_when_claude_exits_on_sigterm_itself(self):
         self.assertEqual(self.turn("sys.exit(143)\n")[0], "")
 
+    def test_usage_limit_is_not_called_an_internet_problem(self):
+        reply, _ = self.turn("result(\"You've hit your weekly limit \\u00b7 resets 8pm\")\nsys.exit(1)\n")
+        self.assertIn("resets 8pm", reply)
+        self.assertNotIn("internet", reply)
+
 
 if __name__ == "__main__":
     unittest.main()
