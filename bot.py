@@ -4694,7 +4694,8 @@ def steer_running(m, channel):
     path = config.data(f"steer_{tasks[-1]['sid']}.json")
     with dm_lock:
         items = json.load(open(path)) if os.path.exists(path) else []
-        items.append({"id": m["id"], "text": f"{name(m)}: {readable(m)}", "from": name(m)})
+        items.append({"id": m["id"], "text": f"{name(m)}: {readable(m)}", "from": name(m),
+                      "message": m})  # it isn't in the task's thread: finish_thread_task requeues it from this
         with open(path + ".tmp", "w") as f:
             json.dump(items, f)
         os.replace(path + ".tmp", path)
@@ -4731,7 +4732,8 @@ def task_request(m, history, need_bang=True):
         # by a lone ping), so judge that instead
         bare = (f"\n\n({name(m)}'s newest message is only a ping with no text: it points the bot at their "
                 f"message(s) just before it, so decide based on those.)")
-    out_path = os.path.join(tempfile.gettempdir(), f"fable_task_{os.getpid()}.txt")
+    out_path = os.path.join(tempfile.gettempdir(), f"fable_task_{os.getpid()}_{m['id']}.txt")  # gates run in parallel
+    gate = TASK_GATE_WORK if m.get("channel_id") in GUEST_CODE else TASK_GATE
     for attempt in range(2):  # the same cheap Codex model as the reply gate; it sometimes times out
         try:
             if os.path.exists(out_path):
@@ -4741,12 +4743,13 @@ def task_request(m, history, need_bang=True):
                  "-c", 'model_reasoning_effort="low"', "-c", 'web_search="disabled"',
                  "--skip-git-repo-check", "--sandbox", "read-only",
                  "--ephemeral", "--output-last-message", out_path, "-"],
-                input=(TASK_GATE_WORK if m.get("channel_id") in GUEST_CODE else TASK_GATE).format(
+                input=gate.format(
                     history=fmt(upto), owner=name(m)).replace("\n\nAnswer with", bare + "\n\nAnswer with"),
                 capture_output=True, text=True, timeout=45,
                 cwd=tempfile.gettempdir())
             with open(out_path) as f:
                 verdict = f.read().strip().upper()
+            os.remove(out_path)
             if verdict.startswith("TASK") or verdict.startswith("CHAT"):
                 return verdict.startswith("TASK")
             print(f"task gate gave no verdict (try {attempt + 1}): {verdict[:60]!r}", flush=True)
@@ -4754,7 +4757,7 @@ def task_request(m, history, need_bang=True):
             print(f"task gate failed (try {attempt + 1}):", repr(e)[:120], flush=True)
     # Codex unavailable (no login, no access to the gate model): without a fallback the gate would silently
     # say CHAT to every request. Ask Claude instead.
-    word = haiku_word(TASK_GATE.format(history=fmt(upto), owner=name(m)).replace("\n\nAnswer with", bare + "\n\nAnswer with"))
+    word = haiku_word(gate.format(history=fmt(upto), owner=name(m)).replace("\n\nAnswer with", bare + "\n\nAnswer with"))
     print(f"task gate fell back to haiku: {word or '(nothing)'}", flush=True)
     if word in ("TASK", "CHAT"):
         return word == "TASK"
@@ -4805,7 +4808,7 @@ thread_tasks = load_thread_tasks()
 def start_thread_task(key, sid, channel, kind):
     with thread_lock:
         thread_tasks[key] = {"sid": sid, "channel": channel, "kind": kind, "guild": getattr(here, "guild", None) or GUILD,
-                             "running": True, "time": time.time()}
+                             "running": True, "time": time.time(), "claim": thread_tasks.get(key, {}).get("claim")}
         save_thread_tasks()
 
 
@@ -4840,6 +4843,7 @@ def thread_steer(m):
             if m.get("_edited_from") is not None and message_age(m["id"]) > EDIT_ANSWER_WINDOW:
                 return False  # an old message edited after the run finished: not worth a follow-up
             task["running"] = True  # claimed: anything sent before the follow-up gets going steers it
+            task["claim"] = str(uuid.uuid4())
             threading.Thread(target=thread_followup, args=(key, dict(task), full), daemon=True).start()
             print(f"thread follow-up for task {key}: {text[:60]!r}", flush=True)
             return True
@@ -4867,13 +4871,14 @@ def thread_followup(key, task, m):
             in_guild(task["guild"], guest_turn, m, history, task["channel"], key, task["sid"])
     finally:
         with thread_lock:
-            if key in thread_tasks:
+            # unless a steer this run missed has already started the next follow-up (see finish_thread_task)
+            if key in thread_tasks and thread_tasks[key].get("claim") == task["claim"]:
                 thread_tasks[key]["running"] = False
 
 
 def finish_thread_task(key):
     """After a run: steers it never picked up start a follow-up (the newest one that may), with the rest
-    of the thread as its context."""
+    of the thread as its context. Ones from the parent channel (steer_running) go back through its queue."""
     with thread_lock:
         task = thread_tasks.get(key)
         if not task:
@@ -4888,8 +4893,11 @@ def finish_thread_task(key):
             except ValueError:
                 pass
             os.remove(path)
+    for item in left:
+        if item.get("message"):  # said in the parent channel: its gate decides again, now that the run is over
+            elsewhere_queue.put(item["message"])
     for item in reversed(left):
-        if thread_steer({"channel_id": key, "id": item["id"]}):
+        if not item.get("message") and thread_steer({"channel_id": key, "id": item["id"]}):
             break
 
 
