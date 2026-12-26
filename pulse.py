@@ -188,7 +188,9 @@ def usage_report(days=7):
 
 
 # --- skip guard --------------------------------------------------------------------------
-SKIP_PREFIXES = ("(preflight skip)", "(triage skip)", "(suppressed)")
+# not "(suppressed)": there the model did run, only its text was held back, and counting it as a skip made every
+# later preflight skip a forced full run
+SKIP_PREFIXES = ("(preflight skip)", "(triage skip)")
 
 
 def consecutive_skips(w):

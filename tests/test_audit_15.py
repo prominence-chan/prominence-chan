@@ -92,6 +92,15 @@ class TestSkipGuard(TempStore):
         self.assertEqual(pulse.must_force(wf.load()["workflows"]["x"], now), "max-skips")
 
 
+    def test_suppressed_run_was_a_real_run(self):
+        now = time.time()
+        w = {"force_hours": 12, "max_skips": 1, "history": [
+            {"time": now - 20 * 3600, "note": "real"},
+            {"time": now - 3600, "note": "(suppressed) muted topic(s) rent; drafted: hi | n"}]}
+        self.assertEqual(pulse.last_real_run(w), now - 3600)
+        self.assertEqual(pulse.must_force(w, now), "")
+
+
 class TestPreflight(TempStore):
     def test_command_quoting(self):
         with mock.patch.object(preflight, "_sh", wraps=preflight._sh) as sh, mock.patch("sys.stdout") as out:
