@@ -5118,7 +5118,8 @@ def server_turn(m, history, channel=None, key=None):
 
         turn = TurnPresence(channel, m, lambda: typing(channel), 0.5)
         errors, out = [], ""
-        threading.Thread(target=lambda: errors.extend(proc.stderr), daemon=True).start()
+        reader = threading.Thread(target=lambda: errors.extend(proc.stderr), daemon=True)
+        reader.start()
         watchdog = threading.Timer(SERVER_TIMEOUT, lambda: proc.poll() is None and os.killpg(proc.pid, 15))
         watchdog.start()
         try:
@@ -5146,13 +5147,14 @@ def server_turn(m, history, channel=None, key=None):
                 side_procs.discard(proc)
             else:
                 server_proc = None
+        reader.join(5)  # the reason it failed may still be on its way: a dead session is only named there
         err = "".join(errors)
         if proc.returncode == 0 and fresh and not side:
             with open(SERVER_SESSION_FILE, "w") as f:
                 f.write(sid)
         if proc.returncode != 0 and not fresh and not side and "conversation" in err.lower():
             os.remove(SERVER_SESSION_FILE)  # the saved session is gone: start over
-        if proc.returncode and proc.returncode < 0:
+        if proc.returncode < 0 or proc.returncode == 143:  # 143: claude caught the SIGTERM and exited by itself
             out = out or "stopped"
         refused = refused_by_api(out)
         out, memo = take_memo(take_status(out or "", ADMIN_ID))
