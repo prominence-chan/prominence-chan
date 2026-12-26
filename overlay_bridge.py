@@ -72,7 +72,7 @@ def wsl_windows_file():
                                  timeout=10, cwd="/mnt/c").stdout.strip()
         path = subprocess.run(["wslpath", "-u", appdata], capture_output=True, text=True, timeout=10).stdout.strip()
         return os.path.join(path, "prominence", "overlay_endpoint.json") if path.startswith("/") else None
-    except (OSError, subprocess.SubprocessError):
+    except (OSError, ValueError, subprocess.SubprocessError):  # ValueError: a user name that isn't UTF-8 in cmd's code page
         return None
 
 
@@ -81,7 +81,7 @@ def endpoint_files():
 
 
 def write_private(path, obj):
-    os.makedirs(os.path.dirname(path), mode=0o700, exist_ok=True)
+    os.makedirs(os.path.dirname(path) or ".", mode=0o700, exist_ok=True)
     fd = os.open(path + ".tmp", os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
     with os.fdopen(fd, "w") as f:
         json.dump(obj, f)
@@ -96,9 +96,11 @@ def saved_token():
     """The token from the last run, so overlays that already read the file keep working across restarts."""
     for f in endpoint_files():
         try:
-            return json.load(open(f))["token"]
-        except (OSError, ValueError, KeyError):
-            pass
+            token = json.load(open(f))["token"]
+        except (OSError, ValueError, KeyError, TypeError):  # TypeError: valid JSON, but not an object
+            continue
+        if token and isinstance(token, str):
+            return token
     return None
 
 

@@ -64,7 +64,8 @@ def _store(path, name=None):
     """Copy a file into media/ under a fresh random key; returns (key, display name)."""
     name = os.path.basename(name or path) or "file"
     ext = os.path.splitext(name)[1].lower()
-    key = secrets.token_urlsafe(12) + (ext if ext[1:].isalnum() and len(ext) <= 8 else "")
+    # ASCII only, like media_path() accepts
+    key = secrets.token_urlsafe(12) + (ext if ext.isascii() and ext[1:].isalnum() and len(ext) <= 8 else "")
     dest = _path("media", key)
     shutil.copyfile(path, dest)
     os.chmod(dest, 0o600)
@@ -88,8 +89,12 @@ def post(text="", images=(), files=(), who="bot", msg_id=None, device=None):
         line = {"id": mid, "at": time.time(), "who": who, "text": text or "", "images": imgs, "files": fls}
         if device:
             line["device"] = device
-        with open(_path("messages.jsonl"), "a") as f:
-            f.write(json.dumps(line) + "\n")
+        with open(_path("messages.jsonl"), "ab+") as f:
+            if f.tell():  # a write cut short (full disk, kill) left no newline: don't glue this message to it
+                f.seek(-1, os.SEEK_END)
+                if f.read(1) != b"\n":
+                    f.write(b"\n")
+            f.write(json.dumps(line).encode() + b"\n")
         _trim()
         return mid
 
