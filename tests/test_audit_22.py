@@ -30,9 +30,9 @@ class TestConfig(Temp):
         return r.stdout.strip()
 
     def test_token_from_prominence_env(self):
-        self.write("config.json", json.dumps({"token": "from-file", "data_dir": self.d}))
-        self.assertEqual(self.run_config("print(config.token())"), "from-file")
-        self.assertEqual(self.run_config("print(config.token())", PROMINENCE_TOKEN="from-env"), "from-env")
+        self.write("config.json", json.dumps({"token": "file", "data_dir": self.d}))
+        self.assertEqual(self.run_config("print(config.token())"), "file")
+        self.assertEqual(self.run_config("print(config.token())", PROMINENCE_TOKEN="env"), "env")
 
     def test_relative_data_dir_is_the_same_from_any_folder(self):
         self.write("config.json", json.dumps({"data_dir": "state"}))
