@@ -81,6 +81,53 @@ class TestDmChat(unittest.TestCase):
         self.assertIn("should i watch it", self.prompts[0])
 
 
+class TestSendDm(unittest.TestCase):
+    def send(self, text):
+        sent = []
+        ns = pull({"dm_parts", "dm_pieces", "send_dm"}, dm_typing=lambda ch: None, owner_dm_channel="0",
+                  time=types.SimpleNamespace(sleep=lambda s: None),
+                  call=lambda method, url, body: sent.append(body["content"]))
+        ns["send_dm"]("5", text)
+        return sent
+
+    def test_long_code_block_keeps_its_fences_in_every_message(self):
+        code = "".join(f"x{n} = {n}\n" for n in range(400))
+        sent = self.send("```py\n" + code + "```")
+        self.assertGreater(len(sent), 1)
+        for piece in sent:
+            self.assertTrue(piece.startswith("```py\n") and piece.endswith("```"), piece[:20] + piece[-20:])
+            self.assertLessEqual(len(piece), 2000)
+        self.assertEqual("".join(p[len("```py\n"):-3] for p in sent), code)
+
+    def test_long_line_in_a_code_block(self):
+        sent = self.send("```\n" + "a" * 4000 + "\n```")
+        self.assertTrue(all(p.count("```") == 2 and len(p) <= 2000 for p in sent), [p[:9] for p in sent])
+        self.assertEqual("".join(sent).count("a"), 4000)
+
+    def test_long_plain_text_is_unchanged(self):
+        lines = "".join(f"line {n}\n" for n in range(600))
+        self.assertEqual("".join(self.send(lines)), lines.rstrip("\n"))
+
+
+class TestSetupNews(unittest.TestCase):
+    def test_a_parallel_copy_does_not_use_up_the_main_sessions_news(self):
+        d = tempfile.mkdtemp(prefix="audit6_")
+        ns = pull({"setup_news"}, config=types.SimpleNamespace(data=lambda n: os.path.join(d, n)))
+        news = ns["setup_news"]
+        news("owner", "old rules", seed_only=True)
+        self.assertIn("new rules", news("owner", "new rules", record=False))  # the parallel copy
+        self.assertIn("new rules", news("owner", "new rules"))  # the main session still hears it, once
+        self.assertEqual(news("owner", "new rules"), "")
+
+    def test_owner_turn_records_only_for_the_main_session(self):
+        with open(os.path.join(HERE, "bot.py")) as f:
+            tree = ast.parse(f.read())
+        turn = next(n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == "owner_turn")
+        calls = [ast.unparse(n) for n in ast.walk(turn) if isinstance(n, ast.Call)
+                 and getattr(n.func, "id", "") == "setup_news" and "seed_only" not in ast.unparse(n)]
+        self.assertTrue(calls and all("record=not side" in c for c in calls), calls)
+
+
 class TestSteerHook(unittest.TestCase):
     def test_command_survives_a_space_in_the_folder(self):
         folder = os.path.join(tempfile.gettempdir(), "my bots")

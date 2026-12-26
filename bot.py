@@ -2825,23 +2825,34 @@ def dm_parts(text):
     return parts + (["\n".join(cur)] if cur else [])
 
 
+def dm_pieces(part):
+    """Cut one message into Discord-sized pieces at line breaks. A code block that spans a cut is closed and
+    reopened, or everything after the first piece loses its formatting."""
+    pieces, cur, fence = [], "", ""  # fence: the opening line of the code block we're inside, if any
+    for line in part.splitlines(keepends=True):
+        closing = fence and line.strip() == "```"  # always fits: a piece may run a little over 1900, not over 2000
+        while len(cur) + len(line) > 1900 and not closing:
+            if cur != fence:
+                pieces.append(cur + ("```" if fence else ""))
+                cur = fence
+            if len(cur) + len(line) > 1900:
+                room = 1900 - len(cur)
+                pieces.append(cur + line[:room] + ("\n```" if fence else ""))
+                line = line[room:]
+        cur += line
+        if line.count("```") % 2:
+            lang = line.rsplit("```", 1)[1].strip()
+            fence = "" if fence else "```" + (lang if re.fullmatch(r"[\w+#.-]{1,20}", lang) else "") + "\n"
+    return pieces + [cur]
+
+
 def send_dm(channel, text):
     """Post `text` as separate messages, one per paragraph, like someone texting. Long reports (more
     than 5 parts) are packed into Discord-sized pieces instead, so they don't flood the DM."""
     parts = dm_parts(text)
     if len(parts) > 5:
         parts = ["\n\n".join(parts)]
-    pieces = []
-    for part in parts:
-        cur = ""
-        for line in part.splitlines(keepends=True):
-            while len(line) > 1900:
-                pieces, cur, line = pieces + ([cur] if cur else []) + [line[:1900]], "", line[1900:]
-            if len(cur) + len(line) > 1900:
-                pieces, cur = pieces + [cur], ""
-            cur += line
-        pieces.append(cur)
-    pieces = [p for p in pieces if p.strip()]
+    pieces = [p for part in parts for p in dm_pieces(part) if p.strip()]
     for k, piece in enumerate(pieces):
         # typing shows right before each text goes out, not for the whole time the work took
         dm_typing(channel)
@@ -2902,11 +2913,12 @@ def refused_by_api(out):
     return api_failed(out) and bool(re.search(r"usage polic|violat|unable to respond to this request", out, re.I))
 
 
-def setup_news(session, tools, seed_only=False):
+def setup_news(session, tools, seed_only=False, record=True):
     """For a resumed session: its system prompt is the one from when it started (claude -p --resume keeps it), so
     when the tool list / rules have changed since it last saw them, say so in the turn itself, once.
     seed_only: a fresh session already has the current setup in its system prompt, so just record it (otherwise
-    its first resumed turn gets the whole tool list again for nothing)."""
+    its first resumed turn gets the whole tool list again for nothing).
+    record=False: a parallel copy of the session reads it, so the session itself still has to be told."""
     import hashlib
     path = config.data(f"setup_seen_{session}.txt")
     digest = hashlib.sha1(tools.encode()).hexdigest()
@@ -2915,8 +2927,9 @@ def setup_news(session, tools, seed_only=False):
             return ""
     except OSError:
         pass
-    with open(path, "w") as f:
-        f.write(digest)
+    if record:
+        with open(path, "w") as f:
+            f.write(digest)
     if seed_only:
         return ""
     return ("[context, not from the owner: your setup changed since this session started. This is your current tool "
@@ -3032,7 +3045,7 @@ def owner_turn(channel, batch, retried=False, side=False):
     if fresh and not side:
         setup_news("owner", tools_text + rules_text, seed_only=True)
     elif not fresh:  # a resumed session keeps the system prompt it started with: hand it the current setup once
-        preface = setup_news("owner", tools_text + rules_text) + preface
+        preface = setup_news("owner", tools_text + rules_text, record=not side) + preface
     if side:
         preface = ("[you're a parallel copy of yourself: the main you is still busy with an earlier task, and this "
                    "message came in meanwhile and is unrelated to it. Handle just this one; don't touch what the "
