@@ -5449,6 +5449,9 @@ no computer, files, code execution, accounts, email, or anyone's private informa
                         if e and e.get("type") == "result"), "").strip()
     except subprocess.TimeoutExpired:
         out = "took too long. gave up"
+    except OSError as e:  # the agent or its folder is missing: say so, or the task would count as running forever
+        print("guest run failed to start:", repr(e), flush=True)
+        out = ""
     finally:
         guest_running -= 1
         done.set()
@@ -5507,8 +5510,11 @@ def catch_up_summons():
         return
     _catch_up_at[0] = time.time()
     time.sleep(8)  # let the session settle so the live path doesn't race us
+    if not logged_in:  # logged out, the live path ignores summons too
+        return
     for ch in GUEST_CHANNELS:
         msgs = call("GET", f"https://discord.com/api/v10/channels/{ch}/messages?limit=40") or []
+        guild = None  # looked up only when something was missed
         answered = {(x.get("message_reference") or {}).get("message_id") for x in msgs if x["author"]["id"] == BOT_ID}
         for m in sorted(msgs, key=lambda x: int(x["id"])):
             age = time.time() - ((int(m["id"]) >> 22) + 1420070400000) / 1000
@@ -5518,9 +5524,14 @@ def catch_up_summons():
             # anything we said after it means it was seen (a chat reply doesn't always quote it)
             if any(x["author"]["id"] == BOT_ID and int(x["id"]) > int(m["id"]) for x in msgs):
                 continue
-            m.setdefault("guild_id", GUILD)
+            # REST messages don't say which server they're from, and a guest channel can be in another one: its
+            # nicknames, roles and memory must come from there, never from the main server
+            guild = guild or (call("GET", f"https://discord.com/api/v10/channels/{ch}") or {}).get("guild_id")
+            if not guild:
+                break
+            m.setdefault("guild_id", guild)
             if "member" not in m:
-                mem = call("GET", f"https://discord.com/api/v10/guilds/{GUILD}/members/{m['author']['id']}") or {}
+                mem = call("GET", f"https://discord.com/api/v10/guilds/{guild}/members/{m['author']['id']}") or {}
                 m["member"] = {"roles": mem.get("roles", [])}
             summons_seen.add(m["id"])
             print(f"catch-up: missed summons in #{channel_name(ch)} from {name(m)}: {(m.get('content') or '')[:60]!r}",
@@ -5639,18 +5650,19 @@ def partner_worker():
         for ch in [c for c in pending if time.time() - last_seen[c] >= 12]:
             msgs = pending.pop(ch)
             try:
-                m = msgs[-1]
-                if hidden(m):
+                # the newest one meant for us: a "?" aside or another bot's post after a request doesn't cancel it
+                msgs = [x for x in msgs if not hidden(x)
+                        and (not x["author"].get("bot") or x["author"]["id"] == PARTNER_ID)]
+                if not msgs:
                     continue
+                m = msgs[-1]
+                if any(not x["author"].get("bot") for x in msgs):  # a human spoke, even if the partner did after
+                    bot_turns[ch] = 0
                 if m["author"].get("bot"):
-                    if m["author"]["id"] != PARTNER_ID:
-                        continue
                     bot_turns[ch] = bot_turns.get(ch, 0) + 1
                     if bot_turns[ch] > PARTNER_BOT_TURN_CAP:
                         print(f"partner: loop guard, not answering in {ch}", flush=True)
                         continue
-                else:
-                    bot_turns[ch] = 0
                 here.guild = m.get("guild_id")
                 partner_place(ch)
                 history = channel_history(ch)
@@ -5748,9 +5760,21 @@ def passive_worker(channel):
         try:
             here.guild = batch[-1].get("guild_id")
             history = channel_history(channel)
-            new = [h for h in history if int(h["id"]) >= int(batch[0]["id"])] or batch
+            # up to the batch's end only: anything newer is still in the queue and gets its own turn (it was
+            # handled twice before). Our own posts since then aren't something to answer
+            new = [h for h in history if int(batch[0]["id"]) <= int(h["id"]) <= int(batch[-1]["id"])
+                   and h["author"]["id"] != BOT_ID] or batch
             if channel in GUEST_CODE:  # a team's chat: anyone's ping or "!" can be work mode; the classifier decides
+                # same limits as elsewhere_worker: the troll-muted get nothing, and work mode can need a role
+                # (only the Gateway's copy of a message carries its author's roles)
+                new = [m for m in new if m["author"]["id"] == ADMIN_ID or not troll_muted(m["author"]["id"])]
+                if not new:
+                    continue
+                need_roles = GUEST_CODE[channel].get("roles")
+                may_work = {m["id"] for m in batch if not need_roles or m["author"]["id"] == ADMIN_ID
+                            or need_roles & set((m.get("member") or {}).get("roles") or [])}
                 owner_bang = next((m for m in reversed(new) if not m["author"].get("bot") and (pinged(m) or bang(m))
+                                   and m["id"] in may_work
                                    and task_request(m, history, need_bang=False)), None)
             else:
                 owner_bang = next((m for m in reversed(new) if m["author"]["id"] == ADMIN_ID and task_request(m, history)), None)
@@ -5822,7 +5846,7 @@ def clean_status(text):
     text = text.strip().strip('"\'').strip()
     if text.lower() in ("", "clear", "none"):
         return ""
-    if len(text) > 60 or re.search(r"<[@#&!:]|https?://|@everyone|@here", text):
+    if len(text) > 60 or re.search(r"<(?:[@#&!:]|a:|/)|https?://|@everyone|@here", text):
         return None
     return text
 
