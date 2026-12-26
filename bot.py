@@ -1860,16 +1860,19 @@ def pick_samples(msgs):
     if len(msgs) <= SAMPLE_COUNT:
         return [m[3][:300] for m in msgs]
     now = time.time()
+    # someone who mostly writes long messages has too few short ones to go by: then length doesn't matter
+    skip_long = sum(len(m[3]) <= SAMPLE_MAX_LEN for m in msgs) >= SAMPLE_COUNT
     convo, last_seen, pool = 0, {}, []
     for mid, cid, _, text in msgs:
         ts = snowflake_time(mid)
         if cid not in last_seen or ts - last_seen[cid] > CONVO_GAP_MIN * 60:
             convo += 1
         last_seen[cid] = ts
-        if len(text) <= SAMPLE_MAX_LEN:
+        if len(text) <= SAMPLE_MAX_LEN or not skip_long:
             weight = 0.5 ** ((now - ts) / 86400 / HALF_LIFE_DAYS)
-            # weighted sampling without replacement: sort by u^(1/w) (Efraimidis-Spirakis)
-            pool.append((random.random() ** (1 / max(weight, 1e-12)), convo, ts, text))
+            # weighted sampling without replacement: sort by u^(1/w) (Efraimidis-Spirakis),
+            # as log(u)/w: the power itself underflows to 0 for messages a few months old, leaving only ties
+            pool.append((math.log(1 - random.random()) / max(weight, 1e-12), convo, ts, text[:300]))
     per_convo, chosen = {}, []
     for _, convo, ts, text in sorted(pool, reverse=True):
         if per_convo.get(convo, 0) >= PER_CONVO_MAX:

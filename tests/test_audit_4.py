@@ -94,6 +94,29 @@ class TestIndex(unittest.TestCase):
         self.assertEqual(index.by_author("u2"), [])
 
 
+class TestSamples(unittest.TestCase):
+    def setUp(self):
+        self.ns = load({"pick_samples", "usable", "snowflake_time", "SAMPLE_COUNT", "SAMPLE_MAX_LEN",
+                        "HALF_LIFE_DAYS", "CONVO_GAP_MIN", "PER_CONVO_MAX"}, time=time, random=random, math=math)
+
+    def msgs(self, n, days_ago, text="m{}"):
+        start = time.time() - days_ago * 86400
+        return [[str(int((start + i * 3600) * 1000 - 1420070400000) << 22), "c", "u", text.format(i)] for i in range(n)]
+
+    def test_old_messages_are_still_sampled_at_random(self):
+        ms = self.msgs(600, 400)
+        random.seed(1)
+        a = self.ns["pick_samples"](ms)
+        b = self.ns["pick_samples"](ms)
+        self.assertEqual(len(a), 200)
+        self.assertNotEqual(a, b)
+
+    def test_only_long_messages(self):
+        got = self.ns["pick_samples"](self.msgs(250, 20, "{} " + "x" * 250))
+        self.assertEqual(len(got), 200)
+        self.assertLessEqual(max(map(len, got)), 300)
+
+
 class TestGateway(unittest.TestCase):
     def run_gateway(self, events, presence_file=None):
         """stay_online over a scripted connection whose clock moves 0.05s a frame. Returns what it sent."""
