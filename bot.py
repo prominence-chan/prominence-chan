@@ -3443,7 +3443,9 @@ def edit_note(before, after):
 
 def edit_matters(before, after):
     """Whether an edit changes what was asked (not just a typo or formatting fix)."""
-    squash = lambda t: re.sub(r"[\W_]+", "", t.lower())
+    # only prose punctuation and markdown are noise: an emoji, "C++" or the point in 1.5 can be the whole edit
+    noise = r"""[\s_*~`'"\u2018\u2019\u201c\u201d,.!?;:()]"""
+    squash = lambda t: re.sub(rf"(?<!\d){noise}|{noise}(?!\d)", "", t.lower())
     if squash(before) == squash(after):
         return False
     prompt = (f"Someone edited a chat message they had sent to an assistant.\nBefore:\n<<<\n{before}\n>>>\n"
@@ -3480,6 +3482,8 @@ def message_edited(d):
             if m["id"] == d["id"]:
                 m["content"] = after
                 return
+    if "guild_id" not in d and hidden(d, dm=True):  # checked here: edit_note's prefix would bury a leading "?"
+        return
     if not edit_matters(before or "", after):
         return
     print(f"edit counts ({ch}): {(before or '')[:40]!r} -> {after[:60]!r}", flush=True)
@@ -3514,6 +3518,15 @@ def message_edited(d):
 
 
 def dm_worker():
+    """Keep dm_loop going: nothing else would read DMs if one bad response or file ended this thread."""
+    while True:
+        try:
+            dm_loop()
+        except Exception as e:
+            print("dm worker error:", repr(e), flush=True)
+
+
+def dm_loop():
     """Fetch new DMs (woken by the Gateway, or every DM_POLL_EVERY s) and hand them to responders."""
     while True:
         try:
@@ -3551,7 +3564,10 @@ def dm_worker():
                     with open(ANSWER_FILE + ".tmp", "w") as f:
                         json.dump({"id": qid, "text": "\n\n".join(dm_text(m) for m in new)}, f)
                     os.replace(ANSWER_FILE + ".tmp", ANSWER_FILE)
-                    os.remove(ASK_FILE)
+                    try:
+                        os.remove(ASK_FILE)
+                    except FileNotFoundError:  # the asker already took the answer and cleaned up
+                        pass
                     print(f"dm answer routed to waiting agent: {new[-1].get('content', '')[:60]!r}", flush=True)
                     new = []
             elif new and not logged_in:
@@ -3578,7 +3594,9 @@ def dm_worker():
 # the owner's DM channel is watched from boot, so it works even while the Gateway is down
 _owner_dm = call("POST", "https://discord.com/api/v10/users/@me/channels", {"recipient_id": ADMIN_ID})
 if _owner_dm:
-    _latest = call("GET", f"https://discord.com/api/v10/channels/{_owner_dm['id']}/messages?limit=1") or []
+    _latest = call("GET", f"https://discord.com/api/v10/channels/{_owner_dm['id']}/messages?limit=1")
+    if _latest is None:  # the fetch failed: start from now, since "0" would answer the DM's oldest messages again
+        _latest = [{"id": str(int(time.time() * 1000 - 1420070400000) << 22)}]
     dm_last[_owner_dm["id"]] = _latest[0]["id"] if _latest else "0"
 threading.Thread(target=dm_worker, daemon=True).start()
 owner_dm_channel = _owner_dm["id"] if _owner_dm else None
@@ -3648,7 +3666,7 @@ def wf_preflight(w):
         return False, "", ""
     env = {**os.environ, "PREFLIGHT_WID": w["id"], "PREFLIGHT_LAST_REAL": str(pulse.last_real_run(w))}
     try:
-        pf = subprocess.run(["/bin/sh", "-c", w["preflight"]], capture_output=True, text=True,
+        pf = subprocess.run(["/bin/sh", "-c", w["preflight"]], capture_output=True, text=True, errors="replace",
                             timeout=w.get("preflight_timeout") or 30, cwd=HERE, env=env)
     except (OSError, subprocess.TimeoutExpired) as e:
         return False, f"\nPreflight check failed: {e!r}\n", ""
