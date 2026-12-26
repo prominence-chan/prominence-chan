@@ -110,6 +110,23 @@ class Upstream(unittest.TestCase):
         self.run_cmd("apply", "--clean-only")
         self.assertEqual(self.read("y.py"), new)
 
+    def test_files_taken_by_a_partial_apply_merge_from_there(self):
+        self.start(x=BASE, y=BASE)
+        self.write(self.install, "x.py", BASE.replace("a = 1", "a = 3"))
+        two, five = BASE.replace("a = 1", "a = 2"), BASE.replace("a = 1", "a = 5")
+        self.commit(x=two, y=two, z=two)
+        self.run_cmd("check")
+        self.run_cmd("apply", "--clean-only")
+        self.commit(y=five, z=five)
+        self.run_cmd("check")
+        self.run_cmd("apply", "--clean-only")
+        self.assertEqual((self.read("y.py"), self.read("z.py")), (five, five))
+        # undoing the second one goes back to the first, and it can be taken again
+        self.run_cmd("rollback")
+        self.assertEqual((self.read("y.py"), self.read("z.py")), (two, two))
+        self.run_cmd("apply", "--clean-only")
+        self.assertEqual((self.read("y.py"), self.read("z.py")), (five, five))
+
     def test_non_ascii_file_name(self):
         self.start(x=BASE)
         self.commit(**{"caf\u00e9": "z = 1\n"})

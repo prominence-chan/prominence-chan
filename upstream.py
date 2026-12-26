@@ -126,6 +126,7 @@ def propose(base, head, only=None):
     shutil.rmtree(os.path.join(out, "files"), ignore_errors=True)  # not before/: rollback needs it
     os.makedirs(os.path.join(out, "files"))
     files = []
+    taken = load_state().get("taken", {})  # path -> commit, when newer than base (apply --clean-only)
     # quotepath off: git would otherwise print non-ASCII names quoted and escaped
     for line in git("-c", "core.quotepath=off", "diff", "--name-status", "--no-renames", base, head).splitlines():
         status, path = line.split("\t", 1)
@@ -139,18 +140,19 @@ def propose(base, head, only=None):
             entry["result"] = "deleted upstream (left in place)"
         else:
             theirs = show(head, path)
-            old = show(base, path) if status != "A" else b""
+            added = status == "A" and path not in taken
+            old = b"" if added else show(taken.get(path, base), path)
             mine = open(local, "rb").read() if os.path.exists(local) else None
-            if mine is None and status != "A":
+            if mine is None and not added:
                 entry["result"] = "not here (removed locally, left out)"
                 merged = None
             elif mine is None:
                 entry["result"] = "new"
                 merged = theirs
-            elif mine == theirs:
+            elif mine == theirs or (path in taken and old == theirs):
                 entry["result"] = "already there"
                 merged = None
-            elif status == "A":
+            elif added:
                 entry["result"] = "collision"  # a local file of the same name: never overwritten
                 merged = None
             elif mine == old:
@@ -446,7 +448,7 @@ def apply(clean_only, quiet=False):
                         + (" (applied on its own)" if quiet else "")])
         st["last_apply"] = {"base": prop["base"], "head": prop["head"], "dir": prop["dir"], "snapshot": snap,
                             "files": [{"path": f["path"], "existed": backup[os.path.join(HERE, f["path"])] is not None}
-                                      for f in todo], "time": time.time()}
+                                      for f in todo], "taken": st.get("taken", {}), "time": time.time()}
         print(f"applied {len(todo)} file(s) (snapshot {snap})")
         if any(f["path"].endswith(".py") for f in todo):
             subprocess.run([sys.executable, sp, "restart", f"upstream merge {prop['head'][:12]}"])
@@ -455,7 +457,10 @@ def apply(clean_only, quiet=False):
     if not bad:
         st["base"] = prop["head"]
         st.pop("proposal", None)
+        st.pop("taken", None)
     else:  # keep the proposal open for the conflicting files, but don't re-offer the clean ones
+        # and merge later upstream changes to those from what was taken now, not from the older base
+        st["taken"] = {**st.get("taken", {}), **{f["path"]: prop["head"] for f in todo}}
         prop["files"] = [f for f in prop["files"] if f not in todo]
         json.dump(prop, open(os.path.join(prop["dir"], "proposal.json"), "w"), indent=1)
     save_state(st)
@@ -488,6 +493,7 @@ def rollback():
         backup[dest] = open(keep, "rb").read() if f["existed"] and os.path.exists(keep) else None
     restore(backup)
     st["base"] = last["base"]
+    st["taken"] = last.get("taken", {})
     st["proposal"] = last["dir"]
     st["held"] = True
     st.pop("auto_at", None)
@@ -544,7 +550,7 @@ def main(argv):
     if cmd == "skip":
         st = load_state()
         st["base"] = st["notified"] = fetch()
-        for k in ("proposal", "auto_at", "held"):
+        for k in ("proposal", "auto_at", "held", "taken"):
             st.pop(k, None)
         save_state(st)
         print("base is now", st["base"][:12])
@@ -553,7 +559,7 @@ def main(argv):
         fetch()
         st = load_state()
         st["base"] = git("rev-parse", argv[1]).strip()
-        for k in ("proposal", "auto_at", "held"):
+        for k in ("proposal", "auto_at", "held", "taken"):
             st.pop(k, None)
         st["notified"] = None
         save_state(st)
