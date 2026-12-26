@@ -119,14 +119,18 @@ def skipped(path):
     return path.startswith("local/") or any(fnmatch.fnmatch(path, g) for g in SKIP)
 
 
-def propose(base, head):
-    """Merge base..head onto this install into a proposal folder (nothing here is touched)."""
+def propose(base, head, only=None):
+    """Merge base..head onto this install into a proposal folder (nothing here is touched).
+    `only`: just these paths."""
     out = os.path.join(PROPOSALS, head[:12])
-    shutil.rmtree(out, ignore_errors=True)
+    shutil.rmtree(os.path.join(out, "files"), ignore_errors=True)  # not before/: rollback needs it
     os.makedirs(os.path.join(out, "files"))
     files = []
-    for line in git("diff", "--name-status", "--no-renames", base, head).splitlines():
+    # quotepath off: git would otherwise print non-ASCII names quoted and escaped
+    for line in git("-c", "core.quotepath=off", "diff", "--name-status", "--no-renames", base, head).splitlines():
         status, path = line.split("\t", 1)
+        if only is not None and path not in only:
+            continue
         entry = {"path": path, "status": status}
         local = os.path.join(HERE, path)
         if skipped(path):
@@ -176,6 +180,15 @@ def propose(base, head):
     prop = {"base": base, "head": head, "dir": out, "files": files, "log": log, "time": time.time()}
     json.dump(prop, open(os.path.join(out, "proposal.json"), "w"), indent=1)
     return prop
+
+
+def refresh(prop):
+    """Merge a pending proposal again: files here may have been edited (self-updates, a conflict ported by
+    hand) since it was made, and copying the old merge over them would undo that."""
+    new = propose(prop["base"], prop["head"], {f["path"] for f in prop["files"]})
+    new["time"] = prop["time"]
+    json.dump(new, open(os.path.join(new["dir"], "proposal.json"), "w"), indent=1)
+    return new
 
 
 def counts(prop):
@@ -335,7 +348,6 @@ def check():
     auto = (not bad and not st.get("held") and AUTO_HOURS > 0 and ancestor(prop["base"], prop["head"]))
     if auto:
         st["auto_at"] = time.time() + AUTO_HOURS * 3600
-        save_state(st)
     tail = f"{take} file{'s' if take != 1 else ''} would merge clean" + (
         f", {bad} need a hand (conflicts, see {prop['dir']}/upstream.diff)" if bad else "")
     if auto:
@@ -344,8 +356,16 @@ def check():
     else:
         tail += (". nothing applied yet" + (" (on hold)" if st.get("held") else "") + ": say merge upstream, or "
                  f"`python3 {os.path.join(HERE, 'upstream.py')} apply`")
-    dm_owner(f"upstream has {n} new commit{'s' if n != 1 else ''} ({config.UPSTREAM_REPO}):\n"
-             + summarize(prop) + f"\n\n{tail}")
+    try:
+        dm_owner(f"upstream has {n} new commit{'s' if n != 1 else ''} ({config.UPSTREAM_REPO}):\n"
+                 + summarize(prop) + f"\n\n{tail}")
+    except Exception:
+        # the owner hasn't heard of it: no timer, and the next check tries again
+        st.pop("auto_at", None)
+        st["notified"] = None
+        save_state(st)
+        raise
+    save_state(st)  # the timer only counts once they've been told
     print(f"proposal {prop['dir']}: {take} to take, {bad} conflicts" + (f", auto {when(st['auto_at'])}" if auto else ""))
     return 0
 
@@ -356,11 +376,14 @@ def auto_due():
     if not prop or not st.get("auto_at") or st.get("held") or time.time() < st["auto_at"]:
         print("up to date" if not prop else "pending proposal, waiting")
         return 0
+    prop = refresh(prop)
     take, bad = counts(prop)
     if bad or not ancestor(prop["base"], prop["head"]):
         st.pop("auto_at", None)
         save_state(st)
         print("pending proposal can't be applied on its own anymore")
+        dm_owner(f"the upstream merge from {when(prop['time'])} doesn't merge clean here anymore, so i left it. "
+                 f"details: {prop['dir']}")
         return 0
     if apply(False, quiet=True) == 0:
         dm_owner(f"no word on the upstream merge from {when(prop['time'])}, so i took it: {take} "
@@ -381,6 +404,7 @@ def apply(clean_only, quiet=False):
     if not prop:
         print("no pending proposal (upstream.py check makes one)")
         return 1
+    prop = refresh(prop)
     take, bad = counts(prop)
     if bad and not clean_only:
         print(f"{bad} file(s) conflict; port them by hand from {prop['dir']}/upstream.diff, then run "
@@ -473,6 +497,7 @@ def rollback():
                     f"({len(last['files'])} file(s)); proposal on hold"])
     if any(f["path"].endswith(".py") for f in last["files"]):
         subprocess.run([sys.executable, sp, "restart", f"rolled back upstream merge {last['head'][:12]}"])
+    propose(last["base"], last["head"])  # an apply --clean-only had dropped the files it took from the list
     print(f"rolled back {len(last['files'])} file(s); the proposal is pending again, on hold")
     return 0
 

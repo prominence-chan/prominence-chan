@@ -98,6 +98,8 @@ def main(argv):
     elif cmd in ("restart", "rollback"):
         if cmd == "rollback":
             snap = rest[0] if rest else latest_snapshot()
+            if snap and not os.path.isdir(snap):
+                snap = os.path.join(SNAPSHOTS, snap)  # `status` lists them by name only
             if not snap or not os.path.isdir(snap):
                 print("no snapshot to roll back to")
                 return 1
